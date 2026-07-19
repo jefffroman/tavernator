@@ -59,7 +59,7 @@ func (i *Installer) Stage(name string, r io.Reader, wantSHA256 string, mode os.F
 		return "", fmt.Errorf("create staging dir: %w", err)
 	}
 
-	f, err := os.CreateTemp(i.paths.Staging, name+".*")
+	f, err := os.CreateTemp(i.paths.Staging, stagingPattern(name, mode))
 	if err != nil {
 		return "", fmt.Errorf("create staging file: %w", err)
 	}
@@ -94,6 +94,37 @@ func (i *Installer) Stage(name string, r io.Reader, wantSHA256 string, mode os.F
 		return "", err
 	}
 	return staged, nil
+}
+
+// stagingPattern names a staged file so it can still be executed where it lies.
+//
+// The pre-flight runs the staged binary before anything is swapped, and Windows
+// will only execute a file whose extension appears in PATHEXT. A temp name like
+// "tavernator.417328913" is not executable there, so the self-check would fail
+// for every update and self-update would be broken on Windows entirely — while
+// looking, from a POSIX workstation, as though it worked.
+//
+// The random component therefore goes in the middle, keeping the extension at
+// the end where the platform expects it.
+func stagingPattern(name string, mode os.FileMode) string {
+	// Reduce to a bare filename, treating both separators as such regardless of
+	// platform. filepath.Base only knows the local one, so a Windows-style name
+	// would pass through a POSIX build unsanitised. The name comes from a signed
+	// manifest and so is only hostile if the signing key already is — but this
+	// costs nothing.
+	base := name
+	if i := strings.LastIndexAny(base, `/\`); i >= 0 {
+		base = base[i+1:]
+	}
+	if base == "" || base == "." || base == ".." {
+		base = "artifact"
+	}
+	ext := filepath.Ext(base)
+
+	if runtime.GOOS == "windows" && mode&0o111 != 0 && !strings.EqualFold(ext, ".exe") {
+		ext = ".exe"
+	}
+	return strings.TrimSuffix(base, filepath.Ext(base)) + "-*" + ext
 }
 
 // SelfCheck runs a staged binary and requires it to report the expected version.

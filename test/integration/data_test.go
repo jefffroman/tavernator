@@ -22,7 +22,7 @@ func TestDataOnlyReleaseAppliesWithoutRestarting(t *testing.T) {
 	h := newHarness(t)
 	h.server.SetNow(serverNow)
 
-	installed := filepath.Join(h.install, "tavernator")
+	installed := h.installedBinary()
 	h.build(v1, installed)
 
 	// The new vocabulary shares no words with the old, so a generated name says
@@ -58,8 +58,8 @@ func TestRollingBackCodeAlsoRollsBackData(t *testing.T) {
 	h := newHarness(t)
 	h.server.SetNow(serverNow)
 
-	h.build(v2, filepath.Join(h.install, "tavernator"))
-	h.build(v1, filepath.Join(h.install, "tavernator.prev"))
+	h.build(v2, h.installedBinary())
+	h.build(v1, filepath.Join(h.install, h.backupName()))
 
 	// The state an installation is in immediately after a code-plus-data update.
 	h.writeWordLists("wordlists.json", "2026.07.19.1", []string{"Spectral"}, []string{"Alembic"})
@@ -94,8 +94,8 @@ func TestCodeRollbackLeavesStandaloneDataAlone(t *testing.T) {
 	h := newHarness(t)
 	h.server.SetNow(serverNow)
 
-	h.build(v2, filepath.Join(h.install, "tavernator"))
-	h.build(v1, filepath.Join(h.install, "tavernator.prev"))
+	h.build(v2, h.installedBinary())
+	h.build(v1, filepath.Join(h.install, h.backupName()))
 
 	h.writeWordLists("wordlists.json", "2026.07.20.1", []string{"Spectral"}, []string{"Alembic"})
 	h.writeWordLists("wordlists.prev.json", "2026.07.12.1", []string{"Rusty"}, []string{"Tankard"})

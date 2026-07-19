@@ -28,7 +28,7 @@ func TestSelfUpdateReplacesTheRunningProcess(t *testing.T) {
 	h := newHarness(t)
 	h.server.SetNow(serverNow)
 
-	installed := filepath.Join(h.install, "tavernator")
+	installed := h.installedBinary()
 	h.build(v1, installed)
 	h.publish(v2, "2026.07.12.1", h.build(v2, filepath.Join(h.dir, "v2", "tavernator")), nil)
 
@@ -70,7 +70,7 @@ func TestSelfUpdateReplacesTheRunningProcess(t *testing.T) {
 	// The previous binary is retained at a fixed path so a rollback never has to
 	// go looking for it.
 	files := h.installedFiles()
-	if !slices.Contains(files, "tavernator.prev") {
+	if !slices.Contains(files, h.backupName()) {
 		t.Errorf("install dir %v has no retained previous binary", files)
 	}
 
@@ -86,7 +86,7 @@ func TestUntrustedSignatureIsRefused(t *testing.T) {
 	h := newHarness(t)
 	h.server.SetNow(serverNow)
 
-	installed := filepath.Join(h.install, "tavernator")
+	installed := h.installedBinary()
 	h.build(v1, installed)
 
 	_, rogue, err := ed25519.GenerateKey(nil)
@@ -108,7 +108,7 @@ func TestUntrustedSignatureIsRefused(t *testing.T) {
 	if got.Update == nil || got.Update.LastCheckError == "" {
 		t.Error("health does not report why the release was rejected")
 	}
-	if !slices.Contains(h.installedFiles(), "tavernator") {
+	if !slices.Contains(h.installedFiles(), filepath.Base(h.installedBinary())) {
 		t.Error("the installed binary went missing after a rejected update")
 	}
 }
@@ -119,7 +119,7 @@ func TestDowngradeIsRefused(t *testing.T) {
 	h := newHarness(t)
 	h.server.SetNow(serverNow)
 
-	installed := filepath.Join(h.install, "tavernator")
+	installed := h.installedBinary()
 	h.build(v2, installed) // running the newer version
 	h.publish(v1, "2026.07.12.1", h.build(v1, filepath.Join(h.dir, "v1", "tavernator")), nil)
 
@@ -141,7 +141,7 @@ func TestStagedReleaseIsHeldUntilItsDate(t *testing.T) {
 	// The server's clock is the authority, and it says the release is not due.
 	h.server.SetNow(time.Date(2026, 7, 18, 12, 0, 0, 0, time.UTC))
 
-	installed := filepath.Join(h.install, "tavernator")
+	installed := h.installedBinary()
 	h.build(v1, installed)
 	future := h.build(v2, filepath.Join(h.dir, "v2", "tavernator"))
 	h.publish(v2, "2026.07.12.1", future, func(m *release.Manifest) {
@@ -175,7 +175,7 @@ func TestStagedReleaseIsHeldUntilItsDate(t *testing.T) {
 func TestHotfixPublishedAfterAStagedReleaseStillInstalls(t *testing.T) {
 	h := newHarness(t)
 
-	installed := filepath.Join(h.install, "tavernator")
+	installed := h.installedBinary()
 	h.build(v1, installed)
 
 	// Published in the order that breaks "latest": the staged release is created
@@ -204,7 +204,7 @@ func TestBrokenBinaryFailsPreflightAndIsNotInstalled(t *testing.T) {
 	h := newHarness(t)
 	h.server.SetNow(serverNow)
 
-	installed := filepath.Join(h.install, "tavernator")
+	installed := h.installedBinary()
 	h.build(v1, installed)
 
 	// A "binary" that is not one. It hashes correctly and its manifest is

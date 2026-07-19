@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/jefffroman/tavernator/internal/httpapi"
+	"github.com/jefffroman/tavernator/internal/install"
 	"github.com/jefffroman/tavernator/internal/probation"
 	"github.com/jefffroman/tavernator/internal/release"
 	"github.com/jefffroman/tavernator/internal/release/faketransport"
@@ -55,6 +56,7 @@ type harness struct {
 	logPath    string
 
 	configOverrides map[string]any
+	logFile         *os.File
 
 	cmd *exec.Cmd
 }
@@ -140,6 +142,19 @@ func (h *harness) writeConfig() {
 		h.t.Fatal(err)
 	}
 }
+
+// paths is the installation layout, named exactly as the product names it.
+// Hardcoding "tavernator" here is what broke every Windows run: an executable
+// must end in .exe there, and install.ExeName is the single place that knows so.
+func (h *harness) paths() install.Paths {
+	return install.PathsFor(h.install, install.ExeName())
+}
+
+// installedBinary is where the running binary lives.
+func (h *harness) installedBinary() string { return h.paths().Current }
+
+// backupName is the retained previous binary's filename.
+func (h *harness) backupName() string { return filepath.Base(h.paths().Backup) }
 
 // build compiles tavernator at the given version, with this harness's public
 // key as its trust root, and returns the binary's path.
@@ -416,8 +431,9 @@ func (h *harness) start() {
 	if err != nil {
 		h.t.Fatal(err)
 	}
+	h.logFile = logFile
 
-	cmd := exec.Command(filepath.Join(h.install, "tavernator"), "--config", h.configPath)
+	cmd := exec.Command(h.installedBinary(), "--config", h.configPath)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {
@@ -436,7 +452,14 @@ func (h *harness) start() {
 func (h *harness) stop() {
 	if pid, err := h.pid(); err == nil {
 		if p, err := os.FindProcess(pid); err == nil {
-			_ = p.Signal(os.Interrupt)
+			// Interrupt cannot be delivered to another process on Windows, so
+			// fall back to Kill. Leaving the successor alive there keeps the log
+			// file open, and Windows refuses to delete an open file — which
+			// surfaces as a confusing TempDir cleanup failure rather than as
+			// what it is.
+			if err := p.Signal(os.Interrupt); err != nil {
+				_ = p.Kill()
+			}
 		}
 	}
 	if h.cmd != nil && h.cmd.Process != nil {
@@ -447,9 +470,13 @@ func (h *harness) stop() {
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := h.health(); err != nil {
-			return
+			break
 		}
 		time.Sleep(pollInterval)
+	}
+	if h.logFile != nil {
+		_ = h.logFile.Close()
+		h.logFile = nil
 	}
 }
 

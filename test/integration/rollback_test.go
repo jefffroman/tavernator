@@ -24,8 +24,8 @@ func TestRepeatedFailureToStartRollsBack(t *testing.T) {
 
 	// v2 is installed and v1 is the retained previous version, exactly as they
 	// would be immediately after an update.
-	h.build(v2, filepath.Join(h.install, "tavernator"))
-	h.build(v1, filepath.Join(h.install, "tavernator.prev"))
+	h.build(v2, h.installedBinary())
+	h.build(v1, filepath.Join(h.install, h.backupName()))
 
 	// v2 has already used up its attempts.
 	h.writeState(probation.State{
@@ -63,7 +63,7 @@ func TestBlacklistedVersionIsNotReinstalled(t *testing.T) {
 	h := newHarness(t)
 	h.server.SetNow(serverNow)
 
-	h.build(v1, filepath.Join(h.install, "tavernator"))
+	h.build(v1, h.installedBinary())
 	h.publish(v2, "2026.07.12.1", h.build(v2, filepath.Join(h.dir, "v2", "tavernator")), nil)
 
 	// v2 has already been tried and failed the maximum number of times.
@@ -99,8 +99,8 @@ func TestHealthyVersionIsPromoted(t *testing.T) {
 	h := newHarness(t)
 	h.server.SetNow(serverNow)
 
-	h.build(v2, filepath.Join(h.install, "tavernator"))
-	h.build(v1, filepath.Join(h.install, "tavernator.prev"))
+	h.build(v2, h.installedBinary())
+	h.build(v1, filepath.Join(h.install, h.backupName()))
 
 	h.writeState(probation.State{
 		Schema:      probation.Schema,

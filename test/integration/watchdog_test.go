@@ -32,7 +32,7 @@ func TestWatchdogRevertsAnUpdateThatDiesOnStartup(t *testing.T) {
 	// A short probe timeout keeps the watchdog's derived deadline short.
 	h.overrideConfig(map[string]any{"probe_timeout": "2s"})
 
-	installed := filepath.Join(h.install, "tavernator")
+	installed := h.installedBinary()
 	h.build(v1, installed)
 
 	// An artifact that passes the pre-flight and then dies. It answers
@@ -96,7 +96,7 @@ func TestRepeatedlyDyingUpdateIsEventuallyBlacklisted(t *testing.T) {
 	h.server.SetNow(serverNow)
 	h.overrideConfig(map[string]any{"probe_timeout": "2s", "max_update_attempts": 1})
 
-	installed := filepath.Join(h.install, "tavernator")
+	installed := h.installedBinary()
 	h.build(v1, installed)
 
 	dying := filepath.Join(h.dir, "dying")
