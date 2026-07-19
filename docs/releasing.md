@@ -25,12 +25,66 @@ It prints the public key. Then:
 | Repository **variable** | `TAVERNATOR_PUBLIC_KEYS` | the printed public key |
 | Environment | `release-signing` | protects the signing job; add reviewers |
 
-Keep `release.key` somewhere safe and out of the repository — `.gitignore`
-already excludes `*.key`. Losing it means no future release can be verified by
-any client already in the field.
+`tavernator-keygen` writes the file `0600` and refuses to overwrite an existing
+one without `-force`. Overwriting a key a fleet already trusts is unrecoverable:
+no future release could be verified by any client in the field.
 
-`tavernator-keygen` refuses to overwrite an existing key file without `-force`,
-for the same reason.
+## Where the private key lives, and where it is used
+
+It is **never a config value**, and no path to it is. The client's `config.json`
+has no key fields at all, and the public key it verifies with is compiled in
+rather than read from anywhere — a trust root reachable from the config is not a
+trust root. See [security.md](security.md#the-trust-root).
+
+The private key is release-side tooling only. It exists in two places:
+
+| Context | Form | Read by |
+|---|---|---|
+| CI | `secrets.TAVERNATOR_SIGNING_KEY` | `$TAVERNATOR_SIGNING_KEY` |
+| Your machine | `release.key`, mode `0600` | `tavernator-sign -key release.key` |
+
+`tavernator-sign` takes `-key <path>` if given and falls back to the environment
+variable otherwise.
+
+### Signing happens in exactly one job
+
+```
+build, build-darwin   public key only, stamped into the binaries
+manifest              no key
+sign                  the private key, as an environment variable   ← only here
+publish, verify       public key only
+```
+
+Builds never see the private key. The public key is a repository *variable*
+rather than a secret, because it is not one — and having it visible in logs makes
+releases auditable.
+
+**In CI the key is never written to disk.** That is deliberate rather than
+stylistic: the `sign` job uploads its working directory as an artifact, so a key
+file written there would be swept into a downloadable artifact. Passing it
+through the environment removes the possibility instead of relying on nobody
+making that mistake.
+
+### Keeping the local copy
+
+`release.key` is only needed to sign from a workstation — testing the pipeline,
+or an out-of-band release when CI is unavailable. For ordinary releases you do
+not need a local copy at all.
+
+If you keep one:
+
+- Store it outside the repository. `.gitignore` excludes `*.key`, but that is a
+  backstop, not a plan.
+- Keep it `0600`. A signing key readable by other local users is no longer a
+  trust root.
+- Back it up somewhere you would trust with a password manager entry. **Losing it
+  is not recoverable by regenerating** — a new key is a *different* trust root,
+  and clients in the field trust only the old one.
+
+If the key is lost or compromised, the recovery is the rotation procedure below,
+which requires shipping a release signed with the *old* key first. Once that is
+impossible, clients already deployed can never be updated again. That asymmetry
+is the reason the key deserves more care than most secrets.
 
 ## Cutting a release
 
