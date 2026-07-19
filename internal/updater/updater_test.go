@@ -153,8 +153,52 @@ func TestConditionalRequestsAvoidRefetching(t *testing.T) {
 		t.Errorf("manifest was fetched again on an unchanged feed (%d -> %d); "+
 			"the ETag is not being sent or not being honoured", afterFirst, got)
 	}
-	if st := h.updater.Status(); st.LastCheckResult != ResultNotModified {
+	st := h.updater.Status()
+	if st.LastCheckResult != ResultNotModified {
 		t.Errorf("LastCheckResult = %q, want %q", st.LastCheckResult, ResultNotModified)
+	}
+	// The feed was unchanged, but the decision must still be reported: it is
+	// re-derived on every check so an embargo expiring is noticed.
+	if st.Decision == "" {
+		t.Error("Decision is empty after a 304; the cached manifest was not re-evaluated")
+	}
+}
+
+// An unchanged feed is not an unchanged decision. A release held under embargo
+// becomes eligible purely because time passed, and the feed does not change
+// when its date arrives — so a 304 must still re-evaluate, or a staged release
+// would wait for an unrelated publish that may never come.
+func TestStagedReleaseIsReconsideredOnAnUnchangedFeed(t *testing.T) {
+	h := newHarness(t)
+	h.publish(t, func(m *release.Manifest) {
+		m.CodeVersion = "2026.08.01.1"
+		m.ReleasedAt = time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	})
+	ctx := context.Background()
+
+	// Before its date: held.
+	h.server.SetNow(time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC))
+	plan, err := h.updater.CheckNow(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Code {
+		t.Fatalf("staged release was planned early: %s", plan.Reason)
+	}
+	fetches := h.server.Requests("/assets/manifest.json")
+
+	// Its date arrives. Nothing about the feed changes.
+	h.server.SetNow(time.Date(2026, 8, 1, 6, 0, 0, 0, time.UTC))
+	plan, err = h.updater.CheckNow(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plan.Code {
+		t.Errorf("staged release was not applied once its date arrived: %s", plan.Reason)
+	}
+	// And it was reconsidered from the cached bytes, not re-downloaded.
+	if got := h.server.Requests("/assets/manifest.json"); got != fetches {
+		t.Errorf("manifest was refetched to re-evaluate (%d -> %d); the cache is unused", fetches, got)
 	}
 }
 

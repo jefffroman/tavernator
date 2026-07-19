@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"unicode/utf8"
 )
@@ -49,6 +50,15 @@ func Parse(b []byte) (*Lists, error) {
 		return nil, err
 	}
 	return &l, nil
+}
+
+// ParseFile reads and validates a data artifact from disk.
+func ParseFile(path string) (*Lists, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read word lists: %w", err)
+	}
+	return Parse(b)
 }
 
 // Validate reports whether the lists are usable. It is deliberately strict:

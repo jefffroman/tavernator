@@ -6,13 +6,16 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jefffroman/tavernator/internal/clock"
 	"github.com/jefffroman/tavernator/internal/config"
+	"github.com/jefffroman/tavernator/internal/install"
 	"github.com/jefffroman/tavernator/internal/release"
 	"github.com/jefffroman/tavernator/internal/verify"
 	"github.com/jefffroman/tavernator/internal/version"
+	"github.com/jefffroman/tavernator/internal/wordlist"
 )
 
 // Backoff bounds for a failing release feed. The floor keeps a transient blip
@@ -80,6 +83,18 @@ type Options struct {
 	// Rand seeds poll jitter. Nil seeds randomly, which is what production
 	// wants: the entire point is that clients do not agree on when to poll.
 	Rand *rand.Rand
+
+	// Installer performs the filesystem swap. Nil makes the updater
+	// report-only, which is what happens when the install directory is not
+	// writable — the client still says what it *would* install on /health.
+	Installer *install.Installer
+
+	// Restarter replaces the process after a code update. Nil means the new
+	// version takes effect at next launch instead.
+	Restarter Restarter
+
+	// Store, if set, receives hot-reloaded word lists.
+	Store *wordlist.Store
 }
 
 // Updater polls the release feed and decides what to do about what it finds.
@@ -94,6 +109,13 @@ type Updater struct {
 	dataMax  int
 	blocked  func() map[string]int
 
+	installer *install.Installer
+	restarter Restarter
+	store     *wordlist.Store
+
+	// applying is the in-process single-flight guard for Apply.
+	applying atomic.Bool
+
 	// rnd is only ever touched from the polling goroutine.
 	rnd     *rand.Rand
 	backoff time.Duration
@@ -101,6 +123,10 @@ type Updater struct {
 	mu     sync.Mutex
 	status Status
 	etag   string
+	// cachedRaw and cachedSig are the manifest the ETag refers to, retained so a
+	// 304 can be re-evaluated against a fresh server time.
+	cachedRaw []byte
+	cachedSig []byte
 }
 
 // New returns an Updater.
@@ -137,7 +163,12 @@ func New(opts Options) (*Updater, error) {
 		dataMin:  opts.DataSchemaMin,
 		dataMax:  opts.DataSchemaMax,
 		blocked:  opts.Blacklist,
-		rnd:      opts.Rand,
+
+		installer: opts.Installer,
+		restarter: opts.Restarter,
+		store:     opts.Store,
+
+		rnd: opts.Rand,
 		status: Status{
 			Enabled: opts.Config.UpdatesEnabled,
 			Source:  opts.Source.String(),
@@ -173,14 +204,42 @@ func (u *Updater) Run(ctx context.Context) {
 			return
 		}
 
-		if _, err := u.CheckNow(ctx); err != nil {
+		plan, err := u.CheckNow(ctx)
+		if err != nil {
+			// Only a failed *check* backs off. The feed being unreachable is
+			// transient and worth retrying sooner than a full interval.
 			delay = u.nextBackoff()
 			u.log.Warn("update check failed", "error", err, "retry_in", delay)
 			continue
 		}
+
 		u.backoff = 0
 		delay = u.intervalDelay()
+
+		if !plan.Any() {
+			continue
+		}
+		if err := u.Apply(ctx, plan); err != nil {
+			// Deliberately no backoff here. A rejected artifact, a failed
+			// self-check, or a read-only install directory will not resolve
+			// itself in thirty seconds, and retrying hard would hammer the
+			// release host to no purpose. Repeatedly bad releases are handled by
+			// the blacklist rather than by retry timing.
+			u.log.Warn("update could not be applied", "error", err, "version", plan.CodeVersion)
+		}
 	}
+}
+
+// CheckAndApply polls and, if the plan calls for it, installs.
+//
+// On a successful code update this does not return: the process has been
+// replaced.
+func (u *Updater) CheckAndApply(ctx context.Context) (Plan, error) {
+	plan, err := u.CheckNow(ctx)
+	if err != nil || !plan.Any() {
+		return plan, err
+	}
+	return plan, u.Apply(ctx, plan)
 }
 
 // CheckNow performs a single poll and evaluation, returning the resulting plan.
@@ -218,14 +277,27 @@ func (u *Updater) CheckNow(ctx context.Context) (Plan, error) {
 	}
 
 	if snap.NotModified {
-		u.record(func(s *Status) {
-			s.LastCheckAt = format(now)
-			s.LastCheckResult = ResultNotModified
-			s.LastCheckError = ""
-			s.ServerTime = format(snap.ServerTime)
-			s.Checks++
-		})
-		return Plan{Reason: "release feed unchanged"}, nil
+		// An unchanged feed is not the same as an unchanged decision.
+		//
+		// A release held under embargo becomes eligible purely because time
+		// passed — the feed does not change when its date arrives. Returning
+		// early here would leave a staged release unapplied until some
+		// *unrelated* release happened to be published, which could be never.
+		// So re-evaluate the cached manifest against the new server time. It
+		// costs nothing: the bytes are already in hand and their signature is
+		// re-checked as part of evaluating them.
+		raw, sig := u.cached()
+		if raw == nil {
+			u.record(func(s *Status) {
+				s.LastCheckAt = format(now)
+				s.LastCheckResult = ResultNotModified
+				s.LastCheckError = ""
+				s.ServerTime = format(snap.ServerTime)
+				s.Checks++
+			})
+			return Plan{Reason: "release feed unchanged"}, nil
+		}
+		snap.Raw, snap.Signature = raw, sig
 	}
 
 	code, data := u.versions()
@@ -252,7 +324,14 @@ func (u *Updater) CheckNow(ctx context.Context) (Plan, error) {
 			s.Decision = plan.Reason
 			return
 		}
+		// Report what the *feed* did, not what the evaluation concluded: an
+		// operator diagnosing polling needs to know whether requests are
+		// actually costing a download. The decision is reported separately, and
+		// is kept fresh even on a 304.
 		s.LastCheckResult = ResultOK
+		if snap.NotModified {
+			s.LastCheckResult = ResultNotModified
+		}
 		s.LastCheckError = ""
 		s.Decision = plan.Reason
 		if plan.Manifest != nil {
@@ -265,12 +344,12 @@ func (u *Updater) CheckNow(ctx context.Context) (Plan, error) {
 		// A rejected release is not a transport failure: the feed answered, and
 		// the answer was refused. Remember the ETag anyway so a hostile or
 		// broken release is not re-downloaded on every single poll.
-		u.setETag(snap.ETag)
+		u.remember(snap.ETag, snap.Raw, snap.Signature)
 		u.log.Warn("release rejected", "error", evalErr, "tag", snap.Tag)
 		return plan, evalErr
 	}
 
-	u.setETag(snap.ETag)
+	u.remember(snap.ETag, snap.Raw, snap.Signature)
 	u.log.Info("release evaluated",
 		"tag", snap.Tag,
 		"code_version", plan.CodeVersion,
@@ -280,10 +359,19 @@ func (u *Updater) CheckNow(ctx context.Context) (Plan, error) {
 	return plan, nil
 }
 
-func (u *Updater) setETag(etag string) {
+// remember stores the ETag and the manifest bytes it refers to, so a later 304
+// can be re-evaluated without refetching.
+func (u *Updater) remember(etag string, raw, sig []byte) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.etag = etag
+	u.cachedRaw, u.cachedSig = raw, sig
+}
+
+func (u *Updater) cached() (raw, sig []byte) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.cachedRaw, u.cachedSig
 }
 
 func (u *Updater) record(mutate func(*Status)) {
