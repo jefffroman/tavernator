@@ -49,6 +49,19 @@ jobs:
                 -X github.com/jefffroman/tavernator/internal/version.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
                 -X github.com/jefffroman/tavernator/internal/verify.embeddedKeysHex=${{ vars.TAVERNATOR_PUBLIC_KEYS }}" \
               ./cmd/tavernator
+
+            # The verifier ships with the release so a first install can be
+            # checked without a Go toolchain. Its name deliberately does not
+            # match the tavernator_* glob the manifest tool scans: it is a
+            # convenience for humans, not part of what a client installs.
+            vout="dist/tavernator-verify_${GOOS}_${GOARCH}"
+            if [ "$GOOS" = windows ]; then vout="${vout}.exe"; fi
+            GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 go build \
+              -trimpath \
+              -o "$vout" \
+              -ldflags "-s -w \
+                -X github.com/jefffroman/tavernator/internal/verify.embeddedKeysHex=${{ vars.TAVERNATOR_PUBLIC_KEYS }}" \
+              ./cmd/tavernator-verify
           done
           ls -l dist/
 
@@ -93,6 +106,14 @@ jobs:
               -o "$out" ./cmd/tavernator
             codesign --force --sign - "$out"
             codesign --verify --verbose "$out"
+
+            vout="dist/tavernator-verify_darwin_${GOARCH}"
+            GOOS=darwin GOARCH="$GOARCH" CGO_ENABLED=0 go build \
+              -trimpath \
+              -ldflags "-s -w \
+                -X github.com/jefffroman/tavernator/internal/verify.embeddedKeysHex=${{ vars.TAVERNATOR_PUBLIC_KEYS }}" \
+              -o "$vout" ./cmd/tavernator-verify
+            codesign --force --sign - "$vout"
           done
           ls -l dist/
 
@@ -166,14 +187,19 @@ jobs:
           TAVERNATOR_SIGNING_KEY: ${{ secrets.TAVERNATOR_SIGNING_KEY }}
         run: go run ./cmd/tavernator-sign -in dist/manifest.json
 
-      # Verify with the public key clients actually carry, before publishing.
+      # Check the signature before publishing, using the verifier that ships in
+      # this very release. It carries the same compiled-in public key clients
+      # will, so this proves the signing key and the published key agree — and it
+      # exercises the artifact users are about to be handed rather than a source
+      # build of it.
+      #
       # A manifest signed by the wrong key would be rejected by every client and
-      # look, from the outside, exactly like a fleet that stopped updating.
-      - name: Verify against the published public key
+      # look, from outside, exactly like a fleet that quietly stopped updating.
+      - name: Verify with the verifier this release ships
         run: |
-          go run ./cmd/tavernator-sign -verify \
-            -in dist/manifest.json \
-            -pub "${{ vars.TAVERNATOR_PUBLIC_KEYS }}"
+          set -euo pipefail
+          chmod +x dist/tavernator-verify_linux_amd64
+          ./dist/tavernator-verify_linux_amd64 -manifest dist/manifest.json
 
       - uses: actions/upload-artifact@v7
         with:
@@ -217,28 +243,32 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Download and verify as a client would
+      # Follow the published install instructions exactly, using the published
+      # verifier. This checks the documented path as well as the release.
+      - name: Verify the published release as a user would
         run: |
           set -euo pipefail
           base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
-          mkdir -p check
-          curl -fsSL "$base/manifest.json"     -o check/manifest.json
-          curl -fsSL "$base/manifest.json.sig" -o check/manifest.json.sig
-          go run ./cmd/tavernator-sign -verify \
-            -in check/manifest.json \
-            -pub "${{ vars.TAVERNATOR_PUBLIC_KEYS }}"
+          mkdir -p check && cd check
 
-      - name: Confirm every declared artifact is downloadable and matches
+          curl -fsSLO "$base/manifest.json"
+          curl -fsSLO "$base/manifest.json.sig"
+          curl -fsSLO "$base/tavernator-verify_linux_amd64"
+          chmod +x tavernator-verify_linux_amd64
+
+          ./tavernator-verify_linux_amd64 -manifest manifest.json
+
+      - name: Confirm every declared artifact downloads and matches
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import hashlib, json, urllib.request
-          m = json.load(open("check/manifest.json"))
-          targets = list(m["code"].values()) + [m["data"]]
-          for a in targets:
-              body = urllib.request.urlopen(a["url"]).read()
-              got = hashlib.sha256(body).hexdigest()
-              assert got == a["sha256"], f'{a["name"]}: {got} != {a["sha256"]}'
-              assert len(body) == a["size"], f'{a["name"]}: size mismatch'
-              print(f'ok {a["name"]}')
-          PY
+          cd check
+          python3 -c "
+          import json
+          m = json.load(open('manifest.json'))
+          for a in list(m['code'].values()) + [m['data']]:
+              print(a['url'])
+          " | while read -r url; do
+            name="$(basename "$url")"
+            curl -fsSL "$url" -o "$name"
+            ./tavernator-verify_linux_amd64 -manifest manifest.json -artifact "$name" | tail -1
+          done

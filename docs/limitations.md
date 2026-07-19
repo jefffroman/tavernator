@@ -43,6 +43,30 @@ The signing key lives in a GitHub Actions secret, which is not an HSM. See
 [security.md](security.md#known-exposure) for the mitigations in place and the
 real fix that is not.
 
+## First-install verification
+
+Every update after the first is verified by the program itself. The **first**
+install is the one nothing has checked, so each release ships
+`tavernator-verify` for every platform, with the trust root compiled in — no Go
+toolchain, no source checkout, no key to paste. See
+[installing.md](installing.md#verify-what-you-downloaded).
+
+What remains is the bootstrap problem, and it cannot be solved by shipping more
+things from the same place: **a verifier downloaded from the release page cannot
+prove the release page is honest.** Anyone able to replace the binary could
+replace the verifier alongside it.
+
+The verifier therefore prints the key it trusts, so it can be compared against
+the one published in the README and in git history — separate paths an attacker
+would have to compromise separately. That converts the question from "is this
+download intact" to "does this key match the one the project publishes
+elsewhere", which is a question a person can actually answer.
+
+**The remedy not taken:** a transparency log, or distribution through a channel
+with independent trust — a package manager, or a key published somewhere with
+its own signing chain. Both are real answers; both are well beyond this
+exercise.
+
 ## Install location
 
 Per-user installs only. A binary installed to `/usr/local/bin` or

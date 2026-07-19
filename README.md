@@ -10,7 +10,16 @@ proving the new version works, and rolling back by itself if it does not.
 
 The generator is deliberately small. The update mechanism is the substance.
 
-## Quick start
+## Install a release
+
+Download the binary for your platform from
+[Releases](https://github.com/jefffroman/tavernator/releases), give it its own
+directory, and run it. It updates itself from then on.
+
+Full instructions — verifying the download, where to put it and why that choice
+matters, keeping it running: **[docs/installing.md](docs/installing.md)**.
+
+## Build from source
 
 ```sh
 go build ./cmd/tavernator
@@ -18,7 +27,7 @@ go build ./cmd/tavernator
 curl localhost:8080     # the sign, and the running version
 ```
 
-Self-update is off in a development build — an unstamped binary has no version
+Self-update is off in a build made this way — an unstamped binary has no version
 and no trust root, so it has nothing to compare against and nothing to verify
 with. See [docs/releasing.md](docs/releasing.md) to build a real one.
 
@@ -46,7 +55,7 @@ Full walkthrough: **[docs/updating.md](docs/updating.md)**
 
 | | |
 |---|---|
-| **Signed releases** | ed25519 over the manifest; public key compiled in. Verified before the bytes are parsed. [→](docs/security.md) |
+| **Signed releases** | ed25519 over the manifest; public key compiled in. Verified before the bytes are parsed. A verifier ships with each release so the first install can be checked too. [→](docs/security.md) |
 | **Downgrade refusal** | An old release's signature is genuine; replaying it must still fail. [→](docs/security.md#downgrade-and-replay) |
 | **Staged releases** | Publish early, dated forward; clients hold until the date. [→](docs/updating.md#staged-releases) |
 | **Server-clock embargo** | Eligibility keys off the release server's `Date`, never the client's clock. [→](docs/updating.md#why-the-servers-clock) |
@@ -61,6 +70,7 @@ Full walkthrough: **[docs/updating.md](docs/updating.md)**
 
 ## Documentation
 
+- **[docs/installing.md](docs/installing.md)** — downloading, verifying, and running a release
 - **[docs/updating.md](docs/updating.md)** — how the update mechanism works, end to end
 - **[docs/word-lists.md](docs/word-lists.md)** — changing the name tables and shipping them
 - **[docs/releasing.md](docs/releasing.md)** — cutting a release, signing, key rotation, forking
@@ -92,8 +102,9 @@ claims above are checked.
 ```
 cmd/tavernator            the program
 cmd/tavernator-keygen     generate a signing key
-cmd/tavernator-sign       sign and verify a manifest
+cmd/tavernator-sign       sign a manifest (needs the private key)
 cmd/tavernator-manifest   build a release manifest
+cmd/tavernator-verify     check a download before running it (ships with releases)
 internal/updater          decide what to install, and do it
 internal/release          CalVer, manifests, the GitHub feed
 internal/verify           the trust root

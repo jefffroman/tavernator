@@ -1,5 +1,12 @@
 // Command tavernator-sign signs a release manifest.
 //
+// It signs and does nothing else. Verification lives in tavernator-verify,
+// which needs no secret and ships with each release. Keeping them apart matters
+// more than the line count saved by combining them: one tool takes the private
+// key that controls the fleet, the other is meant to be handed to strangers, and
+// a single binary that did both invited exactly the confusion of wondering which
+// mode wanted which key.
+//
 // It signs the manifest and nothing else. The manifest carries the SHA-256 of
 // every artifact, so one signature transitively covers all the bytes — and,
 // unlike per-artifact signatures, it binds those bytes to a version number.
@@ -40,9 +47,6 @@ func run(args []string, stdout, stderr io.Writer) error {
 	in := fs.String("in", "", "manifest to sign (required)")
 	out := fs.String("out", "", "signature output path (default: <in>.sig)")
 	keyFile := fs.String("key", "", "private key file (default: $"+signingKeyEnv+")")
-	verifyMode := fs.Bool("verify", false, "verify an existing signature instead of creating one")
-	pubHex := fs.String("pub", "", "public key hex (verify mode)")
-
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -51,10 +55,6 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 	if *out == "" {
 		*out = *in + ".sig"
-	}
-
-	if *verifyMode {
-		return verifySignature(*in, *out, *pubHex, stdout)
 	}
 
 	priv, err := loadKey(*keyFile)
@@ -83,50 +83,6 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("write signature: %w", err)
 	}
 	fmt.Fprintf(stdout, "signed %s -> %s\n", *in, *out)
-	return nil
-}
-
-// verifySignature re-checks a published release exactly as a client would.
-//
-// The release workflow runs this against the artifacts it has just uploaded, so
-// a manifest that no client could verify is caught before any client sees it —
-// the failure mode it guards against is bricking a fleet's ability to update.
-func verifySignature(manifestPath, sigPath, pubHex string, stdout io.Writer) error {
-	if pubHex == "" {
-		return errors.New("-pub is required with -verify")
-	}
-	keys, err := verify.ParseKeyList(pubHex)
-	if err != nil {
-		return err
-	}
-	v, err := verify.NewEd25519Verifier(keys...)
-	if err != nil {
-		return err
-	}
-
-	raw, err := os.ReadFile(manifestPath)
-	if err != nil {
-		return fmt.Errorf("read manifest: %w", err)
-	}
-	sigRaw, err := os.ReadFile(sigPath)
-	if err != nil {
-		return fmt.Errorf("read signature: %w", err)
-	}
-	sig, err := verify.DecodeSignature(sigRaw)
-	if err != nil {
-		return err
-	}
-
-	if err := v.Manifest(raw, sig); err != nil {
-		return err
-	}
-	m, err := release.ParseManifest(raw)
-	if err != nil {
-		return fmt.Errorf("signature is valid but the manifest is not: %w", err)
-	}
-
-	fmt.Fprintf(stdout, "signature OK: %s code=%s data=%s (%d platforms)\n",
-		manifestPath, m.CodeVersion, m.DataVersion, len(m.Code))
 	return nil
 }
 
