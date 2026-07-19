@@ -326,6 +326,20 @@ func loadWordLists(paths install.Paths, log *slog.Logger) (*wordlist.Store, erro
 	return wordlist.NewStoreFromDefaults()
 }
 
+// builtAt parses the link-time build stamp, which arms the build-regression
+// gate. An unparseable stamp disables that gate rather than blocking updates:
+// refusing to update because a timestamp is malformed would be a worse outcome
+// than losing one defence-in-depth check.
+func builtAt(log *slog.Logger) time.Time {
+	t, err := time.Parse(time.RFC3339, version.BuildTime)
+	if err != nil {
+		log.Warn("build timestamp is not RFC3339; build-regression checking is off",
+			"build_time", version.BuildTime)
+		return time.Time{}
+	}
+	return t
+}
+
 // buildUpdater returns a running-capable Updater, or nil with a logged reason.
 //
 // Every path that disables self-update says so out loud. Silent inertness is
@@ -400,6 +414,7 @@ func buildUpdater(
 		},
 		DataSchemaMin: wordlist.SchemaMin,
 		DataSchemaMax: wordlist.SchemaMax,
+		BuiltAt:       builtAt(log),
 	})
 	if err != nil {
 		log.Error("self-update unavailable", "error", err)

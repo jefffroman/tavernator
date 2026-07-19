@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-// ErrNoRelease means the feed is reachable but has published nothing yet. It is
-// an ordinary state for a fresh repository, not a failure.
+// ErrNoRelease means the feed is reachable but has published nothing. It is an
+// ordinary state for a fresh repository, not a failure.
 var ErrNoRelease = errors.New("no release published")
 
 // Query carries what the client already knows, so the server can answer cheaply.
@@ -19,10 +19,24 @@ type Query struct {
 	ETag string
 }
 
-// Snapshot is the result of one poll.
-type Snapshot struct {
+// Ref is one published release, as seen in the feed listing.
+//
+// This is deliberately cheap: a tag, a parsed version, and where to find the
+// manifest. It is enough to decide whether a release is worth downloading,
+// which means a release embargoed until next month costs a string parse rather
+// than a manifest fetch, a signature verification, and a fortnight of cache.
+type Ref struct {
+	Tag     string
+	Version Version
+
+	ManifestURL  string
+	SignatureURL string
+}
+
+// Listing is the result of polling the release feed.
+type Listing struct {
 	// NotModified reports that the feed is unchanged since the ETag in the
-	// Query. Raw and Signature are nil in that case; ServerTime is still set.
+	// Query. Releases is nil in that case; ServerTime is still set.
 	NotModified bool
 
 	ETag string
@@ -33,28 +47,39 @@ type Snapshot struct {
 	// embargoed release early, or refusing every release forever.
 	ServerTime time.Time
 
-	// Raw is the exact manifest bytes as served. It must stay exactly as
-	// received: the signature covers these bytes, so any re-encoding on the way
-	// through would invalidate it.
+	// Releases is the complete current set. Callers must treat it as
+	// authoritative and replace whatever they held before, never merge: a
+	// release vanishing from this list is how a bad release is withdrawn, and
+	// merging would defeat that.
+	Releases []Ref
+}
+
+// Signed is a manifest and its detached signature, exactly as served.
+//
+// Raw must stay byte-for-byte as received: the signature covers these bytes, so
+// any re-encoding on the way through would invalidate it.
+type Signed struct {
 	Raw []byte
-
-	// Signature is the decoded detached signature over Raw.
-	Signature []byte
-
-	// Tag is the release tag, for logging.
-	Tag string
+	Sig []byte
 }
 
 // Source supplies releases.
 //
-// This interface is the seam the entire update mechanism is tested through: the
-// integration suite runs the real GitHub implementation against a local server
-// that speaks the same protocol, so the production code path is what gets
+// The split between List and Manifest is what keeps embargoed releases cheap.
+// List returns only what the feed says exists; Manifest is called for the one
+// release actually being considered.
+//
+// This interface is also the seam the whole update mechanism is tested through:
+// the integration suite runs the real GitHub implementation against a local
+// server speaking the same protocol, so the production code path is what gets
 // exercised rather than a stub standing in for it.
 type Source interface {
-	// Latest returns the current release, or NotModified if the ETag still
+	// List returns the current release feed, or NotModified if the ETag still
 	// matches.
-	Latest(ctx context.Context, q Query) (Snapshot, error)
+	List(ctx context.Context, q Query) (Listing, error)
+
+	// Manifest fetches one release's signed manifest.
+	Manifest(ctx context.Context, ref Ref) (Signed, error)
 
 	// Fetch opens an artifact for reading. The caller closes it.
 	Fetch(ctx context.Context, a Artifact) (io.ReadCloser, error)

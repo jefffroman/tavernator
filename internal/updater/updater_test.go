@@ -82,6 +82,7 @@ func (h *harness) publish(t *testing.T, mutate func(*release.Manifest)) []byte {
 		CodeVersion: "2026.07.19.1",
 		DataVersion: "2026.07.12.1",
 		ReleasedAt:  time.Date(2026, 7, 19, 9, 0, 0, 0, time.UTC),
+		BuiltAt:     time.Date(2026, 7, 19, 8, 0, 0, 0, time.UTC),
 		DataSchema:  1,
 		Code: map[string]release.Artifact{
 			version.Platform(): {
@@ -108,6 +109,53 @@ func (h *harness) publish(t *testing.T, mutate func(*release.Manifest)) []byte {
 	}
 	h.server.SetRelease("v"+m.CodeVersion, raw, []byte(verify.EncodeSignature(ed25519.Sign(testPriv, raw))))
 	return raw
+}
+
+// manifestFetches counts logical manifest downloads. Each one is two requests —
+// the manifest and its detached signature — so count the signatures, which are
+// one to one with fetches.
+func (h *harness) manifestFetches() int { return h.server.Requests(".json.sig") }
+
+// manifestFor builds one signed release without publishing it, so a test can
+// place several on the server at once and control their order.
+func (h *harness) manifestFor(t *testing.T, codeVersion string, releasedAt time.Time, mutate func(*release.Manifest)) faketransport.Release {
+	t.Helper()
+
+	m := &release.Manifest{
+		Schema:      release.ManifestSchema,
+		CodeVersion: codeVersion,
+		DataVersion: "2026.07.12.1",
+		ReleasedAt:  releasedAt,
+		BuiltAt:     releasedAt.Add(-24 * time.Hour),
+		DataSchema:  1,
+		Code: map[string]release.Artifact{
+			version.Platform(): {
+				Name:   "tavernator",
+				URL:    h.server.AssetURL("tavernator"),
+				SHA256: strings.Repeat("ab", 32),
+				Size:   1024,
+			},
+		},
+		Data: release.Artifact{
+			Name:   "wordlists.json",
+			URL:    h.server.AssetURL("wordlists.json"),
+			SHA256: strings.Repeat("cd", 32),
+			Size:   512,
+		},
+	}
+	if mutate != nil {
+		mutate(m)
+	}
+
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return faketransport.Release{
+		Tag:       "v" + codeVersion,
+		Manifest:  raw,
+		Signature: []byte(verify.EncodeSignature(ed25519.Sign(testPriv, raw))),
+	}
 }
 
 func TestCheckNowFindsAnUpdate(t *testing.T) {
@@ -144,12 +192,12 @@ func TestConditionalRequestsAvoidRefetching(t *testing.T) {
 	if _, err := h.updater.CheckNow(ctx); err != nil {
 		t.Fatal(err)
 	}
-	afterFirst := h.server.Requests("/assets/manifest.json")
+	afterFirst := h.manifestFetches()
 
 	if _, err := h.updater.CheckNow(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := h.server.Requests("/assets/manifest.json"); got != afterFirst {
+	if got := h.manifestFetches(); got != afterFirst {
 		t.Errorf("manifest was fetched again on an unchanged feed (%d -> %d); "+
 			"the ETag is not being sent or not being honoured", afterFirst, got)
 	}
@@ -164,11 +212,13 @@ func TestConditionalRequestsAvoidRefetching(t *testing.T) {
 	}
 }
 
-// An unchanged feed is not an unchanged decision. A release held under embargo
-// becomes eligible purely because time passed, and the feed does not change
-// when its date arrives — so a 304 must still re-evaluate, or a staged release
-// would wait for an unrelated publish that may never come.
-func TestStagedReleaseIsReconsideredOnAnUnchangedFeed(t *testing.T) {
+// An embargoed release must cost nothing but a string parse.
+//
+// Its tag carries its date, which is all that is needed to know it is not due,
+// so its manifest is never downloaded. And when the date arrives the feed has
+// not changed — so a 304 must still re-select, or a staged release would wait
+// for an unrelated publish that may never come.
+func TestStagedReleaseIsNotFetchedUntilItsDate(t *testing.T) {
 	h := newHarness(t)
 	h.publish(t, func(m *release.Manifest) {
 		m.CodeVersion = "2026.08.01.1"
@@ -176,7 +226,7 @@ func TestStagedReleaseIsReconsideredOnAnUnchangedFeed(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	// Before its date: held.
+	// Before its date: not due, and not even looked at.
 	h.server.SetNow(time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC))
 	plan, err := h.updater.CheckNow(ctx)
 	if err != nil {
@@ -185,9 +235,12 @@ func TestStagedReleaseIsReconsideredOnAnUnchangedFeed(t *testing.T) {
 	if plan.Code {
 		t.Fatalf("staged release was planned early: %s", plan.Reason)
 	}
-	fetches := h.server.Requests("/assets/manifest.json")
+	if got := h.manifestFetches(); got != 0 {
+		t.Errorf("embargoed release's manifest was downloaded %d times; "+
+			"the tag date alone should have ruled it out", got)
+	}
 
-	// Its date arrives. Nothing about the feed changes.
+	// Its date arrives. Nothing about the feed changes, so this is a 304.
 	h.server.SetNow(time.Date(2026, 8, 1, 6, 0, 0, 0, time.UTC))
 	plan, err = h.updater.CheckNow(ctx)
 	if err != nil {
@@ -196,9 +249,120 @@ func TestStagedReleaseIsReconsideredOnAnUnchangedFeed(t *testing.T) {
 	if !plan.Code {
 		t.Errorf("staged release was not applied once its date arrived: %s", plan.Reason)
 	}
-	// And it was reconsidered from the cached bytes, not re-downloaded.
-	if got := h.server.Requests("/assets/manifest.json"); got != fetches {
-		t.Errorf("manifest was refetched to re-evaluate (%d -> %d); the cache is unused", fetches, got)
+	if got := h.manifestFetches(); got != 1 {
+		t.Errorf("manifest fetched %d times, want exactly 1 once the release came due", got)
+	}
+}
+
+// GitHub's "latest" is the most recently created release, not the highest
+// version — so a hotfix published after a staged release hides it. Listing all
+// releases and applying our own ordering is what keeps both discoverable.
+func TestStagedReleaseSurvivesAHotfixPublishedAfterIt(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	staged := h.manifestFor(t, "2026.08.01.1", time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC), nil)
+	hotfix := h.manifestFor(t, "2026.07.19.1", time.Date(2026, 7, 19, 0, 0, 0, 0, time.UTC), nil)
+
+	// Published in the order that breaks /releases/latest: staged first, then
+	// the hotfix.
+	h.server.SetReleases(staged, hotfix)
+	h.server.SetNow(time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC))
+
+	plan, err := h.updater.CheckNow(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.CodeVersion.String() != "2026.07.19.1" {
+		t.Fatalf("chose %s, want the hotfix 2026.07.19.1 while the other is embargoed", plan.CodeVersion)
+	}
+
+	// The staged release is still there, and becomes eligible on its date.
+	h.server.SetNow(time.Date(2026, 8, 1, 6, 0, 0, 0, time.UTC))
+	plan, err = h.updater.CheckNow(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.CodeVersion.String() != "2026.08.01.1" {
+		t.Errorf("chose %s on the staged release's date; it was hidden behind the hotfix", plan.CodeVersion)
+	}
+}
+
+// Deleting a release is how a bad one is withdrawn, so a release vanishing from
+// the feed must actually stop being installed. That requires replacing the
+// cached listing wholesale rather than merging into it.
+func TestWithdrawnReleaseIsNotInstalled(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	good := h.manifestFor(t, "2026.07.19.1", time.Date(2026, 7, 19, 0, 0, 0, 0, time.UTC), nil)
+	bad := h.manifestFor(t, "2026.07.20.1", time.Date(2026, 7, 20, 0, 0, 0, 0, time.UTC), nil)
+	h.server.SetReleases(good, bad)
+	h.server.SetNow(time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC))
+
+	plan, err := h.updater.CheckNow(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.CodeVersion.String() != "2026.07.20.1" {
+		t.Fatalf("chose %s, want the newest eligible release", plan.CodeVersion)
+	}
+
+	// The maintainer pulls it.
+	h.server.SetReleases(good)
+
+	plan, err = h.updater.CheckNow(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.CodeVersion.String() == "2026.07.20.1" {
+		t.Error("a withdrawn release is still being installed; the cached listing was merged, not replaced")
+	}
+	if plan.CodeVersion.String() != "2026.07.19.1" {
+		t.Errorf("chose %s after the withdrawal, want the remaining 2026.07.19.1", plan.CodeVersion)
+	}
+}
+
+// A release staged before a hotfix is built from older code. By version it is
+// newer, so nothing in the version ordering can catch that installing it would
+// revert the fix — but its build timestamp can.
+func TestReleaseBuiltBeforeTheRunningVersionIsRefused(t *testing.T) {
+	h := newHarness(t)
+	// The running binary was built after the staged release was.
+	h.updater.builtAt = time.Date(2026, 7, 25, 0, 0, 0, 0, time.UTC)
+
+	h.publish(t, func(m *release.Manifest) {
+		m.CodeVersion = "2026.08.01.1"
+		m.ReleasedAt = time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+		m.BuiltAt = time.Date(2026, 7, 19, 0, 0, 0, 0, time.UTC) // pre-hotfix
+	})
+	h.server.SetNow(time.Date(2026, 8, 1, 6, 0, 0, 0, time.UTC))
+
+	plan, err := h.updater.CheckNow(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Code {
+		t.Error("installed a release built before the running version; it would revert newer code")
+	}
+	if !strings.Contains(plan.Reason, "re-cut") {
+		t.Errorf("Reason = %q, want it to explain the release must be re-cut", plan.Reason)
+	}
+}
+
+// A settled client should not re-download the same manifest on every poll.
+func TestSettledClientDoesNotRefetchTheManifest(t *testing.T) {
+	h := newHarness(t)
+	h.publish(t, nil)
+	ctx := context.Background()
+
+	for range 3 {
+		if _, err := h.updater.CheckNow(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := h.manifestFetches(); got != 1 {
+		t.Errorf("manifest fetched %d times across three polls, want 1", got)
 	}
 }
 
@@ -241,7 +405,7 @@ func TestCheckNowReportsNoReleaseAsNormal(t *testing.T) {
 func TestCheckNowRecordsTransportErrors(t *testing.T) {
 	h := newHarness(t)
 	h.publish(t, nil)
-	h.server.FailNext("/releases/latest", http.StatusInternalServerError)
+	h.server.FailNext("/releases", http.StatusInternalServerError)
 
 	if _, err := h.updater.CheckNow(context.Background()); err == nil {
 		t.Fatal("CheckNow() = nil for a 500, want an error")
@@ -259,7 +423,7 @@ func TestCheckNowRecordsTransportErrors(t *testing.T) {
 func TestRateLimitIsReportedActionably(t *testing.T) {
 	h := newHarness(t)
 	h.publish(t, nil)
-	h.server.FailNext("/releases/latest", http.StatusForbidden)
+	h.server.FailNext("/releases", http.StatusForbidden)
 
 	_, err := h.updater.CheckNow(context.Background())
 	if err == nil {
@@ -319,10 +483,10 @@ func TestRejectedReleaseIsNotRefetched(t *testing.T) {
 	ctx := context.Background()
 
 	_, _ = h.updater.CheckNow(ctx)
-	afterFirst := h.server.Requests("/assets/manifest.json")
+	afterFirst := h.manifestFetches()
 	_, _ = h.updater.CheckNow(ctx)
 
-	if got := h.server.Requests("/assets/manifest.json"); got != afterFirst {
+	if got := h.manifestFetches(); got != afterFirst {
 		t.Errorf("a rejected release was refetched (%d -> %d)", afterFirst, got)
 	}
 }

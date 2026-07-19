@@ -6,6 +6,10 @@
 // would pass whether or not the real client parses GitHub's responses
 // correctly; this does not.
 //
+// It holds several releases at once on purpose. An earlier single-release
+// version could not express a staged release sitting behind a later hotfix,
+// which is exactly the situation that hid two real bugs.
+//
 // It deliberately does not import testing, so it can be used from integration
 // binaries and benchmarks as well as unit tests.
 package faketransport
@@ -22,17 +26,24 @@ import (
 	"time"
 )
 
+// Release is one published release.
+type Release struct {
+	Tag        string
+	Manifest   []byte
+	Signature  []byte
+	Draft      bool
+	Prerelease bool
+}
+
 // Server is a fake release host.
 type Server struct {
 	http *httptest.Server
 
 	mu       sync.Mutex
-	tag      string
+	releases []Release
 	assets   map[string][]byte
-	order    []string
 	now      time.Time
 	requests map[string]int
-	// failNext maps a path suffix to a status code to return once.
 	failNext map[string]int
 	noDate   bool
 }
@@ -55,35 +66,51 @@ func (s *Server) URL() string { return s.http.URL }
 // Close shuts the server down.
 func (s *Server) Close() { s.http.Close() }
 
-// SetRelease publishes a release with the given tag, manifest, and signature.
-func (s *Server) SetRelease(tag string, manifest, signature []byte) {
+// SetReleases replaces the entire published set.
+//
+// Replacing rather than appending is what lets a test withdraw a release, which
+// is how a bad release is actually pulled in production.
+func (s *Server) SetReleases(rs ...Release) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.tag = tag
-	s.setAssetLocked("manifest.json", manifest)
-	s.setAssetLocked("manifest.json.sig", signature)
+	s.releases = rs
+	for _, r := range rs {
+		s.assets[manifestAsset(r.Tag)] = r.Manifest
+		s.assets[signatureAsset(r.Tag)] = r.Signature
+	}
 }
 
-// SetAsset publishes an additional downloadable artifact.
+// AddRelease publishes one more release alongside the existing ones.
+func (s *Server) AddRelease(r Release) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.releases = append(s.releases, r)
+	s.assets[manifestAsset(r.Tag)] = r.Manifest
+	s.assets[signatureAsset(r.Tag)] = r.Signature
+}
+
+// SetRelease publishes a single release, replacing any others.
+func (s *Server) SetRelease(tag string, manifest, signature []byte) {
+	s.SetReleases(Release{Tag: tag, Manifest: manifest, Signature: signature})
+}
+
+// SetAsset publishes a downloadable artifact.
 func (s *Server) SetAsset(name string, content []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.setAssetLocked(name, content)
-}
-
-func (s *Server) setAssetLocked(name string, content []byte) {
-	if _, exists := s.assets[name]; !exists {
-		s.order = append(s.order, name)
-	}
 	s.assets[name] = content
 }
 
-// ClearRelease makes the server report that nothing has been published.
-func (s *Server) ClearRelease() {
+// ClearReleases makes the server report that nothing is published.
+func (s *Server) ClearReleases() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.tag = ""
+	s.releases = nil
 }
+
+// ClearRelease is ClearReleases, kept for readability at call sites that only
+// ever published one.
+func (s *Server) ClearRelease() { s.ClearReleases() }
 
 // SetNow sets the clock reported in the Date header, which is what drives
 // release-embargo decisions on the client.
@@ -108,14 +135,15 @@ func (s *Server) FailNext(suffix string, status int) {
 	s.failNext[suffix] = status
 }
 
-// Requests returns how many requests hit paths ending in suffix. Tests use this
-// to assert that conditional requests are actually saving round trips.
-func (s *Server) Requests(suffix string) int {
+// Requests counts requests whose path contains match. Tests use this to assert
+// that conditional requests are saving round trips, and — more importantly —
+// that an embargoed release's manifest is never downloaded at all.
+func (s *Server) Requests(match string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	total := 0
 	for path, n := range s.requests {
-		if strings.HasSuffix(path, suffix) {
+		if strings.Contains(path, match) {
 			total += n
 		}
 	}
@@ -125,12 +153,15 @@ func (s *Server) Requests(suffix string) int {
 // AssetURL is the download URL the server advertises for an asset.
 func (s *Server) AssetURL(name string) string { return s.http.URL + "/assets/" + name }
 
+func manifestAsset(tag string) string  { return "manifest-" + tag + ".json" }
+func signatureAsset(tag string) string { return "manifest-" + tag + ".json.sig" }
+
 func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.requests[r.URL.Path]++
-	now, tag, noDate := s.now, s.tag, s.noDate
+	now, noDate := s.now, s.noDate
 	for suffix, status := range s.failNext {
-		if strings.HasSuffix(r.URL.Path, suffix) {
+		if strings.Contains(r.URL.Path, suffix) {
 			delete(s.failNext, suffix)
 			s.mu.Unlock()
 			if status == http.StatusForbidden {
@@ -147,8 +178,8 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	setDate(w, now, noDate)
 
 	switch {
-	case strings.HasSuffix(r.URL.Path, "/releases/latest"):
-		s.handleLatest(w, r, tag)
+	case strings.HasSuffix(r.URL.Path, "/releases"):
+		s.handleList(w, r)
 	case strings.HasPrefix(r.URL.Path, "/assets/"):
 		s.handleAsset(w, r)
 	default:
@@ -167,42 +198,52 @@ func setDate(w http.ResponseWriter, now time.Time, suppress bool) {
 	w.Header().Set("Date", now.UTC().Format(http.TimeFormat))
 }
 
-func (s *Server) handleLatest(w http.ResponseWriter, r *http.Request, tag string) {
-	if tag == "" {
+func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	releases := append([]Release(nil), s.releases...)
+	s.mu.Unlock()
+
+	if len(releases) == 0 {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 
-	s.mu.Lock()
-	manifest := s.assets["manifest.json"]
-	assets := make([]map[string]any, 0, len(s.order))
-	for _, name := range s.order {
-		assets = append(assets, map[string]any{
-			"name":                 name,
-			"browser_download_url": s.http.URL + "/assets/" + name,
-			"size":                 len(s.assets[name]),
+	out := make([]map[string]any, 0, len(releases))
+	fingerprint := sha256.New()
+	for _, rel := range releases {
+		fingerprint.Write([]byte(rel.Tag))
+		fingerprint.Write(rel.Manifest)
+
+		out = append(out, map[string]any{
+			"tag_name":   rel.Tag,
+			"draft":      rel.Draft,
+			"prerelease": rel.Prerelease,
+			"assets": []map[string]any{
+				{
+					"name":                 "manifest.json",
+					"browser_download_url": s.AssetURL(manifestAsset(rel.Tag)),
+					"size":                 len(rel.Manifest),
+				},
+				{
+					"name":                 "manifest.json.sig",
+					"browser_download_url": s.AssetURL(signatureAsset(rel.Tag)),
+					"size":                 len(rel.Signature),
+				},
+			},
 		})
 	}
-	s.mu.Unlock()
 
-	// The ETag tracks the manifest, so publishing a release changes it and
-	// re-polling an unchanged one does not.
-	sum := sha256.Sum256(append([]byte(tag), manifest...))
-	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+	// The ETag covers the whole set, so publishing or withdrawing any release
+	// invalidates it while re-polling an unchanged feed does not.
+	etag := `"` + hex.EncodeToString(fingerprint.Sum(nil)[:8]) + `"`
 	w.Header().Set("ETag", etag)
-
-	if match := r.Header.Get("If-None-Match"); match == etag {
+	if r.Header.Get("If-None-Match") == etag {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"tag_name":   tag,
-		"draft":      false,
-		"prerelease": false,
-		"assets":     assets,
-	})
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {

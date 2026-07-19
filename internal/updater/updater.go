@@ -3,6 +3,7 @@ package updater
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"sync"
@@ -95,6 +96,10 @@ type Options struct {
 
 	// Store, if set, receives hot-reloaded word lists.
 	Store *wordlist.Store
+
+	// BuiltAt is when the running binary was built, enabling the
+	// build-regression gate. Zero disables it.
+	BuiltAt time.Time
 }
 
 // Updater polls the release feed and decides what to do about what it finds.
@@ -112,6 +117,7 @@ type Updater struct {
 	installer *install.Installer
 	restarter Restarter
 	store     *wordlist.Store
+	builtAt   time.Time
 
 	// applying is the in-process single-flight guard for Apply.
 	applying atomic.Bool
@@ -123,10 +129,14 @@ type Updater struct {
 	mu     sync.Mutex
 	status Status
 	etag   string
-	// cachedRaw and cachedSig are the manifest the ETag refers to, retained so a
-	// 304 can be re-evaluated against a fresh server time.
-	cachedRaw []byte
-	cachedSig []byte
+	// listing is the release feed the ETag refers to: tags and URLs only, so a
+	// 304 can be re-selected against a fresh server date. Manifests are never
+	// cached — one is fetched only for the release actually being considered.
+	listing []release.Ref
+	// manifest is the last manifest fetched, and the tag it belongs to. Only
+	// ever the release currently under consideration — never a speculative one.
+	manifestTag string
+	manifest    release.Signed
 }
 
 // New returns an Updater.
@@ -167,6 +177,7 @@ func New(opts Options) (*Updater, error) {
 		installer: opts.Installer,
 		restarter: opts.Restarter,
 		store:     opts.Store,
+		builtAt:   opts.BuiltAt,
 
 		rnd: opts.Rand,
 		status: Status{
@@ -252,7 +263,7 @@ func (u *Updater) CheckNow(ctx context.Context) (Plan, error) {
 	etag := u.etag
 	u.mu.Unlock()
 
-	snap, err := u.src.Latest(ctx, release.Query{ETag: etag})
+	listing, err := u.src.List(ctx, release.Query{ETag: etag})
 	now := u.clock.Now()
 
 	switch {
@@ -276,48 +287,83 @@ func (u *Updater) CheckNow(ctx context.Context) (Plan, error) {
 		return Plan{}, err
 	}
 
-	if snap.NotModified {
-		// An unchanged feed is not the same as an unchanged decision.
-		//
-		// A release held under embargo becomes eligible purely because time
-		// passed — the feed does not change when its date arrives. Returning
-		// early here would leave a staged release unapplied until some
-		// *unrelated* release happened to be published, which could be never.
-		// So re-evaluate the cached manifest against the new server time. It
-		// costs nothing: the bytes are already in hand and their signature is
-		// re-checked as part of evaluating them.
-		raw, sig := u.cached()
-		if raw == nil {
-			u.record(func(s *Status) {
-				s.LastCheckAt = format(now)
-				s.LastCheckResult = ResultNotModified
-				s.LastCheckError = ""
-				s.ServerTime = format(snap.ServerTime)
-				s.Checks++
-			})
-			return Plan{Reason: "release feed unchanged"}, nil
-		}
-		snap.Raw, snap.Signature = raw, sig
+	// An unchanged feed is not the same as an unchanged decision: a release held
+	// under embargo becomes eligible purely because time passed, and nothing
+	// about the feed changes when its date arrives. So a 304 re-selects from the
+	// cached listing against the fresh server time.
+	//
+	// Only the listing is cached — tags and URLs, a few hundred bytes. The
+	// manifest of a release we are not allowed to install yet is never fetched
+	// at all: its tag already carries the date, which is the only thing needed
+	// to know it is not due.
+	if listing.NotModified {
+		listing.Releases = u.cachedListing()
+	} else {
+		// Replace wholesale, never merge. A release disappearing from the feed
+		// is how a bad one is withdrawn, and merging would keep installing
+		// something the maintainer has deliberately pulled.
+		u.remember(listing.ETag, listing.Releases)
 	}
 
 	code, data := u.versions()
+	serverDay := truncateToDay(listing.ServerTime)
+
+	ref, ok := selectRelease(listing.Releases, serverDay)
+	if !ok {
+		u.record(func(s *Status) {
+			s.LastCheckAt = format(now)
+			s.LastCheckResult = resultFor(listing.NotModified)
+			s.LastCheckError = ""
+			s.ServerTime = format(listing.ServerTime)
+			s.Checks++
+			s.Decision = fmt.Sprintf("no eligible release; running %s with word lists %s", code, data)
+		})
+		return Plan{Reason: "no eligible release"}, nil
+	}
+
+	// Only now is a manifest worth fetching: this is the release we would
+	// install if its signed contents agree with what the tag implied.
+	//
+	// Reuse the last one when the feed was unchanged and the same release is
+	// still selected, so a settled client does not re-download the same manifest
+	// on every poll forever. The reuse is conditional on a 304 — a changed feed
+	// may mean the release was re-cut — and it is only ever the manifest of the
+	// release actually under consideration. A release that is not due yet is
+	// still never fetched at all.
+	signed, ok := u.cachedManifest(ref.Tag, listing.NotModified)
+	if !ok {
+		fetched, err := u.src.Manifest(ctx, ref)
+		if err != nil {
+			u.record(func(s *Status) {
+				s.LastCheckAt = format(now)
+				s.LastCheckResult = ResultError
+				s.LastCheckError = err.Error()
+				s.Checks++
+			})
+			return Plan{}, err
+		}
+		signed = fetched
+		u.rememberManifest(ref.Tag, fetched)
+	}
+
 	plan, evalErr := Evaluate(u.verifier, Inputs{
-		Raw:           snap.Raw,
-		Sig:           snap.Signature,
-		ServerTime:    snap.ServerTime,
-		RunningCode:   code,
-		RunningData:   data,
-		Platform:      version.Platform(),
-		DataSchemaMin: u.dataMin,
-		DataSchemaMax: u.dataMax,
-		Blacklist:     u.blocked(),
-		MaxAttempts:   u.cfg.MaxUpdateAttempts,
+		Raw:            signed.Raw,
+		Sig:            signed.Sig,
+		ServerTime:     listing.ServerTime,
+		RunningCode:    code,
+		RunningData:    data,
+		RunningBuiltAt: u.builtAt,
+		Platform:       version.Platform(),
+		DataSchemaMin:  u.dataMin,
+		DataSchemaMax:  u.dataMax,
+		Blacklist:      u.blocked(),
+		MaxAttempts:    u.cfg.MaxUpdateAttempts,
 	})
 
 	u.record(func(s *Status) {
 		s.LastCheckAt = format(now)
 		s.Checks++
-		s.ServerTime = format(snap.ServerTime)
+		s.ServerTime = format(listing.ServerTime)
 		if evalErr != nil {
 			s.LastCheckResult = ResultError
 			s.LastCheckError = evalErr.Error()
@@ -328,10 +374,7 @@ func (u *Updater) CheckNow(ctx context.Context) (Plan, error) {
 		// operator diagnosing polling needs to know whether requests are
 		// actually costing a download. The decision is reported separately, and
 		// is kept fresh even on a 304.
-		s.LastCheckResult = ResultOK
-		if snap.NotModified {
-			s.LastCheckResult = ResultNotModified
-		}
+		s.LastCheckResult = resultFor(listing.NotModified)
 		s.LastCheckError = ""
 		s.Decision = plan.Reason
 		if plan.Manifest != nil {
@@ -341,17 +384,12 @@ func (u *Updater) CheckNow(ctx context.Context) (Plan, error) {
 	})
 
 	if evalErr != nil {
-		// A rejected release is not a transport failure: the feed answered, and
-		// the answer was refused. Remember the ETag anyway so a hostile or
-		// broken release is not re-downloaded on every single poll.
-		u.remember(snap.ETag, snap.Raw, snap.Signature)
-		u.log.Warn("release rejected", "error", evalErr, "tag", snap.Tag)
+		u.log.Warn("release rejected", "error", evalErr, "tag", ref.Tag)
 		return plan, evalErr
 	}
 
-	u.remember(snap.ETag, snap.Raw, snap.Signature)
 	u.log.Info("release evaluated",
-		"tag", snap.Tag,
+		"tag", ref.Tag,
 		"code_version", plan.CodeVersion,
 		"data_version", plan.DataVersion,
 		"decision", plan.Reason,
@@ -359,19 +397,69 @@ func (u *Updater) CheckNow(ctx context.Context) (Plan, error) {
 	return plan, nil
 }
 
-// remember stores the ETag and the manifest bytes it refers to, so a later 304
-// can be re-evaluated without refetching.
-func (u *Updater) remember(etag string, raw, sig []byte) {
+// selectRelease picks the newest release whose tag date has arrived.
+//
+// Filtering on the tag is what keeps an embargoed release cheap: its date is
+// right there in the tag, so it is skipped without fetching or storing
+// anything. This is only ever an optimisation — the tag is unsigned,
+// attacker-controlled metadata, so a mislabelled release costs at most a wasted
+// fetch and is still refused by the signed embargo gate in Evaluate. Tags decide
+// what is worth downloading; signatures decide what runs.
+func selectRelease(refs []release.Ref, serverDay time.Time) (release.Ref, bool) {
+	var best release.Ref
+	found := false
+	for _, r := range refs {
+		if r.Version.Date().After(serverDay) {
+			continue // not due yet
+		}
+		if !found || r.Version.After(best.Version) {
+			best, found = r, true
+		}
+	}
+	return best, found
+}
+
+func resultFor(notModified bool) string {
+	if notModified {
+		return ResultNotModified
+	}
+	return ResultOK
+}
+
+// remember stores the ETag and the listing it refers to, so a later 304 can be
+// re-selected against a fresh server date without refetching.
+func (u *Updater) remember(etag string, refs []release.Ref) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.etag = etag
-	u.cachedRaw, u.cachedSig = raw, sig
+	u.listing = refs
 }
 
-func (u *Updater) cached() (raw, sig []byte) {
+func (u *Updater) cachedListing() []release.Ref {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return u.cachedRaw, u.cachedSig
+	return u.listing
+}
+
+// cachedManifest returns the manifest last fetched for tag, but only when the
+// feed reported no change. A modified feed may mean the release was re-cut
+// under the same tag, so the cache is not trusted across one.
+func (u *Updater) cachedManifest(tag string, feedUnchanged bool) (release.Signed, bool) {
+	if !feedUnchanged {
+		return release.Signed{}, false
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if tag != u.manifestTag || u.manifest.Raw == nil {
+		return release.Signed{}, false
+	}
+	return u.manifest, true
+}
+
+func (u *Updater) rememberManifest(tag string, signed release.Signed) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.manifestTag, u.manifest = tag, signed
 }
 
 func (u *Updater) record(mutate func(*Status)) {

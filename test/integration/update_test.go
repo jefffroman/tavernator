@@ -143,6 +143,37 @@ func TestStagedReleaseIsHeldUntilItsDate(t *testing.T) {
 	}
 }
 
+// GitHub's "latest" release is the most recently created one, not the highest
+// version — so a hotfix published after a staged release hides it entirely, and
+// the staged release would never install. Listing all releases and applying our
+// own ordering is what keeps both visible.
+//
+// This is the scenario that motivated moving off /releases/latest, exercised
+// here with real binaries rather than only in unit tests.
+func TestHotfixPublishedAfterAStagedReleaseStillInstalls(t *testing.T) {
+	h := newHarness(t)
+
+	installed := filepath.Join(h.install, "tavernator")
+	h.build(v1, installed)
+
+	// Published in the order that breaks "latest": the staged release is created
+	// first, then the hotfix.
+	staged := h.stage("2026.08.01.1", h.build("2026.08.01.1", filepath.Join(h.dir, "staged", "tavernator")), nil)
+	hotfix := h.stage(v2, h.build(v2, filepath.Join(h.dir, "hotfix", "tavernator")), nil)
+	h.server.SetReleases(staged, hotfix)
+
+	// A day on which the hotfix is due and the staged release is not.
+	h.server.SetNow(time.Date(2026, 7, 19, 12, 0, 0, 0, time.UTC))
+
+	h.start()
+	h.triggerCheck()
+
+	got := h.waitForVersion(v2, 30*time.Second)
+	if got.Code != v2 {
+		t.Fatalf("running %s, want the hotfix %s", got.Code, v2)
+	}
+}
+
 // A binary that cannot report itself healthy must never be swapped in. The
 // pre-flight runs it while the working version is still installed, so the cost
 // of a bad release is a rejected update rather than a client that no longer

@@ -27,11 +27,19 @@ const (
 	SignatureAsset = "manifest.json.sig"
 )
 
-// maxManifestBytes bounds how much is read into memory for the manifest and its
-// signature. These are small documents; a release host that serves something
-// enormous is malfunctioning or hostile, and either way should not be able to
-// exhaust a client's memory.
+// maxManifestBytes bounds how much is read into memory for a manifest, its
+// signature, or the feed listing. These are small documents; a release host
+// serving something enormous is malfunctioning or hostile, and either way
+// should not be able to exhaust a client's memory.
 const maxManifestBytes = 1 << 20 // 1 MiB
+
+// perPage is the listing page size.
+//
+// Only the first page is read. The feed is sorted newest-first, so this bounds
+// how many releases can be published during an embargo before an older staged
+// release falls off the end and stops being discoverable. 100 is GitHub's
+// maximum and is a great many releases for that window.
+const perPage = 100
 
 // Options configures a Source.
 type Options struct {
@@ -110,13 +118,19 @@ type ghRelease struct {
 	Assets     []ghAsset `json:"assets"`
 }
 
-// Latest fetches the newest published release and its signed manifest.
-func (s *Source) Latest(ctx context.Context, q release.Query) (release.Snapshot, error) {
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/releases/latest", s.baseURL, s.owner, s.repo)
+// List reads the release feed.
+//
+// It deliberately lists rather than asking for the latest release. GitHub's
+// "latest" is the most recently created release, not the highest version — so a
+// release staged for a future date is hidden the moment any hotfix is published
+// after it, and would then never install. Listing lets the client apply its own
+// ordering and its own notion of eligibility.
+func (s *Source) List(ctx context.Context, q release.Query) (release.Listing, error) {
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/releases?per_page=%d", s.baseURL, s.owner, s.repo, perPage)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return release.Snapshot{}, err
+		return release.Listing{}, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
@@ -127,7 +141,7 @@ func (s *Source) Latest(ctx context.Context, q release.Query) (release.Snapshot,
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return release.Snapshot{}, fmt.Errorf("query %s: %w", s, err)
+		return release.Listing{}, fmt.Errorf("query %s: %w", s, err)
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, resp.Body)
@@ -141,64 +155,80 @@ func (s *Source) Latest(ctx context.Context, q release.Query) (release.Snapshot,
 	// recoverable; installing an embargoed release early is not.
 	serverTime, err := parseDate(resp.Header.Get("Date"))
 	if err != nil {
-		return release.Snapshot{}, err
+		return release.Listing{}, err
 	}
 
 	switch resp.StatusCode {
 	case http.StatusNotModified:
-		return release.Snapshot{
-			NotModified: true,
-			ETag:        q.ETag,
-			ServerTime:  serverTime,
-		}, nil
+		return release.Listing{NotModified: true, ETag: q.ETag, ServerTime: serverTime}, nil
 	case http.StatusOK:
 	case http.StatusNotFound:
-		return release.Snapshot{ServerTime: serverTime}, release.ErrNoRelease
+		return release.Listing{ServerTime: serverTime}, release.ErrNoRelease
 	case http.StatusForbidden, http.StatusTooManyRequests:
-		return release.Snapshot{}, rateLimitError(resp)
+		return release.Listing{}, rateLimitError(resp)
 	default:
-		return release.Snapshot{}, fmt.Errorf("query %s: unexpected status %s", s, resp.Status)
+		return release.Listing{}, fmt.Errorf("query %s: unexpected status %s", s, resp.Status)
 	}
 
-	var rel ghRelease
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxManifestBytes)).Decode(&rel); err != nil {
-		return release.Snapshot{}, fmt.Errorf("decode release from %s: %w", s, err)
-	}
-	// /releases/latest already excludes these, but a fork could point at an
-	// endpoint that does not.
-	if rel.Draft || rel.Prerelease {
-		return release.Snapshot{ServerTime: serverTime}, release.ErrNoRelease
+	var raw []ghRelease
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxManifestBytes)).Decode(&raw); err != nil {
+		return release.Listing{}, fmt.Errorf("decode releases from %s: %w", s, err)
 	}
 
-	manifestAsset, ok := findAsset(rel.Assets, ManifestAsset)
-	if !ok {
-		return release.Snapshot{}, fmt.Errorf("release %s has no %s asset", rel.TagName, ManifestAsset)
+	listing := release.Listing{ETag: resp.Header.Get("ETag"), ServerTime: serverTime}
+	for _, r := range raw {
+		ref, ok := toRef(r)
+		if !ok {
+			// Not one of ours: a draft, a prerelease, a tag that is not CalVer,
+			// or a release without a signed manifest. Skipping is correct and
+			// unremarkable — a repository may hold releases this scheme did not
+			// produce.
+			continue
+		}
+		listing.Releases = append(listing.Releases, ref)
 	}
-	sigAsset, ok := findAsset(rel.Assets, SignatureAsset)
-	if !ok {
-		return release.Snapshot{}, fmt.Errorf("release %s has no %s asset", rel.TagName, SignatureAsset)
-	}
+	return listing, nil
+}
 
-	raw, err := s.download(ctx, manifestAsset.URL, maxManifestBytes)
+func toRef(r ghRelease) (release.Ref, bool) {
+	if r.Draft || r.Prerelease {
+		return release.Ref{}, false
+	}
+	v, err := release.ParseVersion(strings.TrimPrefix(r.TagName, "v"))
 	if err != nil {
-		return release.Snapshot{}, fmt.Errorf("fetch %s: %w", ManifestAsset, err)
+		return release.Ref{}, false
 	}
-	sigRaw, err := s.download(ctx, sigAsset.URL, maxManifestBytes)
+	manifest, ok := findAsset(r.Assets, ManifestAsset)
+	if !ok {
+		return release.Ref{}, false
+	}
+	sig, ok := findAsset(r.Assets, SignatureAsset)
+	if !ok {
+		return release.Ref{}, false
+	}
+	return release.Ref{
+		Tag:          r.TagName,
+		Version:      v,
+		ManifestURL:  manifest.URL,
+		SignatureURL: sig.URL,
+	}, true
+}
+
+// Manifest fetches one release's signed manifest.
+func (s *Source) Manifest(ctx context.Context, ref release.Ref) (release.Signed, error) {
+	raw, err := s.download(ctx, ref.ManifestURL, maxManifestBytes)
 	if err != nil {
-		return release.Snapshot{}, fmt.Errorf("fetch %s: %w", SignatureAsset, err)
+		return release.Signed{}, fmt.Errorf("fetch %s for %s: %w", ManifestAsset, ref.Tag, err)
+	}
+	sigRaw, err := s.download(ctx, ref.SignatureURL, maxManifestBytes)
+	if err != nil {
+		return release.Signed{}, fmt.Errorf("fetch %s for %s: %w", SignatureAsset, ref.Tag, err)
 	}
 	sig, err := verify.DecodeSignature(sigRaw)
 	if err != nil {
-		return release.Snapshot{}, err
+		return release.Signed{}, err
 	}
-
-	return release.Snapshot{
-		ETag:       resp.Header.Get("ETag"),
-		ServerTime: serverTime,
-		Raw:        raw,
-		Signature:  sig,
-		Tag:        rel.TagName,
-	}, nil
+	return release.Signed{Raw: raw, Sig: sig}, nil
 }
 
 // Fetch opens an artifact for streaming.

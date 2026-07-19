@@ -32,6 +32,10 @@ type Inputs struct {
 	RunningCode release.Version
 	RunningData release.Version
 
+	// RunningBuiltAt is when the running binary was built. Zero means unknown,
+	// which disables the build-regression gate rather than failing it.
+	RunningBuiltAt time.Time
+
 	// Platform is version.Platform(), the "GOOS/GOARCH" manifest key.
 	Platform string
 
@@ -125,7 +129,24 @@ func Evaluate(v verify.Verifier, in Inputs) (Plan, error) {
 		return plan, nil
 	}
 
-	// Gate 5: downgrade. Refusing older versions stops a replay of an old,
+	// Gate 5: build regression. A release staged for a future date is built
+	// before it ships, so a hotfix published during the embargo window is
+	// lower-versioned but newer-built. Installing the staged release on its date
+	// would silently revert the fix, and no version comparison can catch that —
+	// by version it really is newer.
+	//
+	// This is ultimately a release-engineering error, and the remedy is to
+	// re-cut the staged release with the fix merged. Detecting it here turns a
+	// silent regression into a loud refusal that says so.
+	if !in.RunningBuiltAt.IsZero() && m.BuiltAt.Before(in.RunningBuiltAt) {
+		plan.Reason = fmt.Sprintf(
+			"release %s was built %s, before the running version was built %s; "+
+				"it would revert newer code and must be re-cut",
+			codeVer, m.BuiltAt.UTC().Format(time.RFC3339), in.RunningBuiltAt.UTC().Format(time.RFC3339))
+		return plan, nil
+	}
+
+	// Gate 6: downgrade. Refusing older versions stops a replay of an old,
 	// validly signed release carrying a known vulnerability. Signatures alone do
 	// not help here: the old manifest's signature is genuine.
 	switch codeVer.Compare(in.RunningCode) {
@@ -135,7 +156,7 @@ func Evaluate(v verify.Verifier, in Inputs) (Plan, error) {
 	case 0:
 		// Same code. Data may still have moved.
 	default:
-		// Gate 6: platform. A newer release that does not ship a build for this
+		// Gate 7: platform. A newer release that does not ship a build for this
 		// OS/arch is not an error — it may simply not target us yet.
 		art, ok := m.CodeFor(in.Platform)
 		if !ok {
@@ -146,7 +167,7 @@ func Evaluate(v verify.Verifier, in Inputs) (Plan, error) {
 		}
 	}
 
-	// Gate 7: data. The word lists are versioned independently of the binary, so
+	// Gate 8: data. The word lists are versioned independently of the binary, so
 	// a data-only release is applied without a restart.
 	if dataVer.After(in.RunningData) {
 		switch {

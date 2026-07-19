@@ -40,6 +40,7 @@ func manifest(mut func(*release.Manifest)) *release.Manifest {
 		CodeVersion: "2026.07.19.1",
 		DataVersion: "2026.07.12.1",
 		ReleasedAt:  time.Date(2026, 7, 19, 9, 0, 0, 0, time.UTC),
+		BuiltAt:     time.Date(2026, 7, 19, 8, 0, 0, 0, time.UTC),
 		DataSchema:  1,
 		Code: map[string]release.Artifact{
 			"darwin/arm64": art("tavernator_darwin_arm64"),

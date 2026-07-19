@@ -47,6 +47,16 @@ type Manifest struct {
 	// rollout can be timed to an announcement.
 	ReleasedAt time.Time `json:"released_at"`
 
+	// BuiltAt is when the artifacts were built, which is not the same as when
+	// the release goes live and is the whole point of recording it separately.
+	//
+	// Staging a release creates a gap between the two, and a hotfix published
+	// inside that gap produces a lower-versioned release built from newer code.
+	// On its date the staged release would then install and silently revert the
+	// fix — a regression no version comparison can detect, because by version it
+	// genuinely is newer. Comparing build times catches it.
+	BuiltAt time.Time `json:"built_at"`
+
 	// DataSchema is the word list schema the data artifact conforms to, so a
 	// client can tell whether it is able to parse it before downloading.
 	DataSchema int `json:"data_schema"`
@@ -89,6 +99,11 @@ func (m *Manifest) Validate() error {
 	}
 	if m.ReleasedAt.IsZero() {
 		return errors.New("manifest: released_at is required")
+	}
+	// Required rather than optional: an optional safety check is an absent one,
+	// and the release pipeline has this value trivially to hand.
+	if m.BuiltAt.IsZero() {
+		return errors.New("manifest: built_at is required")
 	}
 	if m.DataSchema < 1 {
 		return fmt.Errorf("manifest: data_schema %d is not valid", m.DataSchema)

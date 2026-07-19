@@ -169,7 +169,10 @@ func (h *harness) publish(codeVersion, dataVersion, binaryPath string, mutate fu
 		CodeVersion: codeVersion,
 		DataVersion: dataVersion,
 		ReleasedAt:  mustDate(h.t, codeVersion),
-		DataSchema:  wordlist.SchemaMin,
+		// Built the day before release, which is the ordinary case: a staged
+		// release is built before it ships.
+		BuiltAt:    mustDate(h.t, codeVersion).Add(-24 * time.Hour),
+		DataSchema: wordlist.SchemaMin,
 		Code: map[string]release.Artifact{
 			version.Platform(): {
 				Name:   "tavernator",
@@ -198,6 +201,58 @@ func (h *harness) publish(codeVersion, dataVersion, binaryPath string, mutate fu
 	h.server.SetAsset("tavernator", binary)
 	h.server.SetAsset("wordlists.json", data)
 	h.server.SetRelease("v"+codeVersion, raw, []byte(sig))
+}
+
+// stage builds a signed release without publishing it, so a test can place
+// several on the server at once and control the order they appear in.
+func (h *harness) stage(codeVersion, binaryPath string, mutate func(*release.Manifest)) faketransport.Release {
+	h.t.Helper()
+
+	binary, err := os.ReadFile(binaryPath)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	data := h.defaultWordLists("2026.07.12.1")
+
+	m := &release.Manifest{
+		Schema:      release.ManifestSchema,
+		CodeVersion: codeVersion,
+		DataVersion: "2026.07.12.1",
+		ReleasedAt:  mustDate(h.t, codeVersion),
+		BuiltAt:     mustDate(h.t, codeVersion).Add(-24 * time.Hour),
+		DataSchema:  wordlist.SchemaMin,
+		Code: map[string]release.Artifact{
+			version.Platform(): {
+				Name:   "tavernator-" + codeVersion,
+				URL:    h.server.AssetURL("tavernator-" + codeVersion),
+				SHA256: sha256Hex(h.t, binary),
+				Size:   int64(len(binary)),
+			},
+		},
+		Data: release.Artifact{
+			Name:   "wordlists.json",
+			URL:    h.server.AssetURL("wordlists.json"),
+			SHA256: sha256Hex(h.t, data),
+			Size:   int64(len(data)),
+		},
+	}
+	if mutate != nil {
+		mutate(m)
+	}
+
+	raw, err := json.Marshal(m)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+
+	h.server.SetAsset("tavernator-"+codeVersion, binary)
+	h.server.SetAsset("wordlists.json", data)
+
+	return faketransport.Release{
+		Tag:       "v" + codeVersion,
+		Manifest:  raw,
+		Signature: []byte(verify.EncodeSignature(ed25519.Sign(h.priv, raw))),
+	}
 }
 
 // publishSignedBy is publish with a different signing key, for the rejection
