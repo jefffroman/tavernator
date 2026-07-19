@@ -25,10 +25,6 @@ var (
 	Commit = "unknown"
 	// BuildTime is the RFC3339 UTC timestamp of the build.
 	BuildTime = "unknown"
-	// DataVersion is the CalVer version of the word lists shipped with this
-	// binary. It is overwritten at runtime once a data artifact is loaded from
-	// disk, so treat version.Get() as the source of truth rather than this var.
-	DataVersion = Dev
 )
 
 // IsDev reports whether this binary was built without version stamping.
@@ -39,27 +35,28 @@ func IsDev() bool { return Code == Dev }
 // e.g. "darwin/arm64". It must match the keys produced by the release workflow.
 func Platform() string { return runtime.GOOS + "/" + runtime.GOARCH }
 
-// Info is the build identity as reported over HTTP.
+// Info is the identity of the binary itself. It deliberately excludes the word
+// list version: that is runtime state read from the data artifact on disk, and
+// it changes without the binary changing. See httpapi.Health for the combined
+// view.
 type Info struct {
-	Code        string `json:"code_version"`
-	DataVersion string `json:"data_version"`
-	Commit      string `json:"commit"`
-	BuildTime   string `json:"build_time"`
-	GoVersion   string `json:"go_version"`
-	Platform    string `json:"platform"`
-	Dev         bool   `json:"dev"`
+	Code      string `json:"code_version"`
+	Commit    string `json:"commit"`
+	BuildTime string `json:"build_time"`
+	GoVersion string `json:"go_version"`
+	Platform  string `json:"platform"`
+	Dev       bool   `json:"dev"`
 }
 
 // Get returns the current build identity.
 func Get() Info {
 	return Info{
-		Code:        Code,
-		DataVersion: DataVersion,
-		Commit:      Commit,
-		BuildTime:   BuildTime,
-		GoVersion:   runtime.Version(),
-		Platform:    Platform(),
-		Dev:         IsDev(),
+		Code:      Code,
+		Commit:    Commit,
+		BuildTime: BuildTime,
+		GoVersion: runtime.Version(),
+		Platform:  Platform(),
+		Dev:       IsDev(),
 	}
 }
 
