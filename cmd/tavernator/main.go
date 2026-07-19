@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jefffroman/tavernator/internal/config"
 	"github.com/jefffroman/tavernator/internal/httpapi"
 	"github.com/jefffroman/tavernator/internal/tavern"
 	"github.com/jefffroman/tavernator/internal/version"
@@ -44,7 +45,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 	// exec — turning a bricked client into a merely rejected update.
 	selfcheck := fs.Bool("selfcheck", false, "print build identity as JSON and exit; used to validate a staged binary")
 	showVersion := fs.Bool("version", false, "print version and exit")
-	addr := fs.String("addr", "127.0.0.1:8080", "address to serve on")
+	configPath := fs.String("config", "", "path to config file (default: per-user config dir)")
+	addr := fs.String("addr", "", "address to serve on (overrides listen_addr from config)")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -64,6 +66,26 @@ func run(args []string, stdout, stderr io.Writer) error {
 
 	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
+	if *configPath == "" {
+		p, err := config.DefaultPath()
+		if err != nil {
+			return err
+		}
+		*configPath = p
+	}
+	cfg, wrote, err := config.LoadOrCreate(*configPath)
+	if err != nil {
+		return err
+	}
+	if wrote {
+		log.Info("config written", "path", *configPath)
+	}
+
+	listenAddr := cfg.ListenAddr
+	if *addr != "" {
+		listenAddr = *addr
+	}
+
 	// Word lists come from the embedded defaults for now. Phase 5 introduces the
 	// install directory and loads the on-disk data artifact in preference,
 	// falling back to these if it is missing or corrupt.
@@ -82,9 +104,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	ln, err := net.Listen("tcp", *addr)
+	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
-		return fmt.Errorf("listen on %s: %w", *addr, err)
+		return fmt.Errorf("listen on %s: %w", listenAddr, err)
 	}
 
 	log.Info("tavernator starting",
@@ -94,6 +116,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		"data_version", lists.Version,
 		"combinations", lists.Combinations(),
 		"addr", ln.Addr().String(),
+		"config", *configPath,
+		"updates_enabled", cfg.UpdatesEnabled,
 	)
 	if info.Dev {
 		log.Warn("development build: self-update is disabled")
@@ -121,7 +145,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 		log.Info("shutting down")
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.DrainTimeout.Duration())
 	defer cancel()
 
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
