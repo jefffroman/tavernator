@@ -105,9 +105,9 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v7
         with: { name: dist-linux-windows, path: dist }
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v7
         with: { name: dist-darwin, path: dist }
 
       - name: Assemble
@@ -150,7 +150,7 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v7
         with: { name: dist-manifest, path: dist }
 
       - name: Sign
@@ -179,7 +179,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v7
         with: { name: dist-signed, path: dist }
 
       - name: Upload assets
