@@ -19,7 +19,11 @@ import (
 
 	"github.com/jefffroman/tavernator/internal/config"
 	"github.com/jefffroman/tavernator/internal/httpapi"
+	"github.com/jefffroman/tavernator/internal/release"
+	"github.com/jefffroman/tavernator/internal/release/github"
 	"github.com/jefffroman/tavernator/internal/tavern"
+	"github.com/jefffroman/tavernator/internal/updater"
+	"github.com/jefffroman/tavernator/internal/verify"
 	"github.com/jefffroman/tavernator/internal/version"
 	"github.com/jefffroman/tavernator/internal/wordlist"
 )
@@ -95,7 +99,19 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 	lists := store.Load()
 
-	srv := httpapi.New(tavern.New(store, nil), store)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	opts := []httpapi.Option{}
+	if upd := buildUpdater(cfg, store, log); upd != nil {
+		opts = append(opts, httpapi.WithUpdater(upd.Status, func(ctx context.Context) (string, error) {
+			plan, err := upd.CheckNow(ctx)
+			return plan.Reason, err
+		}))
+		go upd.Run(ctx)
+	}
+
+	srv := httpapi.New(tavern.New(store, nil), store, opts...)
 
 	httpServer := &http.Server{
 		Handler: srv.Handler(),
@@ -123,9 +139,6 @@ func run(args []string, stdout, stderr io.Writer) error {
 		log.Warn("development build: self-update is disabled")
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	serveErr := make(chan error, 1)
 	go func() {
 		err := httpServer.Serve(ln)
@@ -152,4 +165,69 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("graceful shutdown: %w", err)
 	}
 	return <-serveErr
+}
+
+// buildUpdater returns a running-capable Updater, or nil with a logged reason.
+//
+// Every path that disables self-update says so out loud. Silent inertness is
+// the worst outcome for this feature: a fleet that has quietly stopped updating
+// looks exactly like a fleet that is up to date.
+func buildUpdater(cfg config.Config, store *wordlist.Store, log *slog.Logger) *updater.Updater {
+	switch {
+	case !cfg.UpdatesEnabled:
+		log.Info("self-update disabled by config")
+		return nil
+	case version.IsDev():
+		// A dev build has no position in the version ordering, so the downgrade
+		// gate could not protect it.
+		log.Warn("self-update unavailable: development build")
+		return nil
+	}
+
+	runningCode, err := release.ParseVersion(version.Code)
+	if err != nil {
+		log.Error("self-update unavailable: build version is not CalVer", "version", version.Code, "error", err)
+		return nil
+	}
+
+	v, err := verify.Embedded()
+	if err != nil {
+		log.Error("self-update unavailable: no trust root compiled in", "error", err)
+		return nil
+	}
+
+	src, err := github.New(github.Options{
+		BaseURL:   cfg.APIBaseURL,
+		Repo:      cfg.Repo,
+		UserAgent: "tavernator/" + version.Code,
+	})
+	if err != nil {
+		log.Error("self-update unavailable: bad release source config", "error", err)
+		return nil
+	}
+
+	upd, err := updater.New(updater.Options{
+		Config:   cfg,
+		Source:   src,
+		Verifier: v,
+		Logger:   log,
+		Versions: func() (release.Version, release.Version) {
+			// Data version is read live: it changes underneath us when word
+			// lists are hot-reloaded.
+			data, err := release.ParseVersion(store.Load().Version)
+			if err != nil {
+				data = release.Version{}
+			}
+			return runningCode, data
+		},
+		DataSchemaMin: wordlist.SchemaMin,
+		DataSchemaMax: wordlist.SchemaMax,
+	})
+	if err != nil {
+		log.Error("self-update unavailable", "error", err)
+		return nil
+	}
+
+	log.Info("self-update enabled", "source", src.String(), "interval", cfg.CheckInterval)
+	return upd
 }

@@ -5,6 +5,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/jefffroman/tavernator/internal/updater"
 	"github.com/jefffroman/tavernator/internal/version"
 )
 
@@ -23,11 +24,15 @@ type Health struct {
 	PID       int    `json:"pid"`
 	StartedAt string `json:"started_at"`
 	UptimeSec int64  `json:"uptime_seconds"`
+
+	// Update is absent when self-update is unavailable — a development build,
+	// or one without a trust root compiled in.
+	Update *updater.Status `json:"update,omitempty"`
 }
 
 func (s *Server) health() Health {
 	lists := s.store.Load()
-	return Health{
+	h := Health{
 		Info:         version.Get(),
 		DataVersion:  lists.Version,
 		Combinations: lists.Combinations(),
@@ -35,6 +40,11 @@ func (s *Server) health() Health {
 		StartedAt:    s.started.UTC().Format(time.RFC3339),
 		UptimeSec:    int64(s.now().Sub(s.started).Seconds()),
 	}
+	if s.updateStatus != nil {
+		st := s.updateStatus()
+		h.Update = &st
+	}
+	return h
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

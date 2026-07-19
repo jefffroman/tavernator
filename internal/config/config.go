@@ -27,6 +27,30 @@ import (
 // older binaries cannot safely ignore.
 const Schema = 1
 
+// Where a client looks for releases, before any config file is read.
+//
+// These are link-time overridable for the same reason the trust root is, and
+// they belong together: a fork cannot sign releases with the upstream's private
+// key, so it must rebuild with its own key regardless. Making the release feed
+// require a *different* mechanism — patching this file, or shipping a config to
+// every client before it first runs — would mean forking is two unrelated
+// operations instead of one build:
+//
+//	go build -ldflags "\
+//	  -X github.com/jefffroman/tavernator/internal/verify.embeddedKeysHex=<their key> \
+//	  -X github.com/jefffroman/tavernator/internal/config.defaultRepo=their-org/tavernator \
+//	  -X github.com/jefffroman/tavernator/internal/config.defaultAPIBaseURL=https://ghe.their-org.com/api/v3"
+//
+// A stamped value that is malformed is caught by Validate at first start, with
+// the path to the offending config named — not silently ignored.
+//
+// These are vars rather than consts solely so -X can reach them. Runtime config
+// still wins: this only decides what a fresh install starts out pointing at.
+var (
+	defaultRepo       = "jefffroman/tavernator"
+	defaultAPIBaseURL = "https://api.github.com"
+)
+
 // Config is the on-disk client configuration.
 type Config struct {
 	Schema int `json:"schema"`
@@ -74,8 +98,8 @@ func Default() Config {
 	return Config{
 		Schema:            Schema,
 		UpdatesEnabled:    true,
-		Repo:              "jefffroman/tavernator",
-		APIBaseURL:        "https://api.github.com",
+		Repo:              defaultRepo,
+		APIBaseURL:        defaultAPIBaseURL,
 		CheckInterval:     Duration(1 * time.Hour),
 		CheckJitter:       Duration(10 * time.Minute),
 		ListenAddr:        "127.0.0.1:8080",

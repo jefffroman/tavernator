@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"math/rand/v2"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jefffroman/tavernator/internal/tavern"
+	"github.com/jefffroman/tavernator/internal/updater"
 	"github.com/jefffroman/tavernator/internal/version"
 	"github.com/jefffroman/tavernator/internal/wordlist"
 )
@@ -146,6 +148,85 @@ func TestNonGETIsRejected(t *testing.T) {
 
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusMethodNotAllowed)
+	}
+}
+
+// The admin endpoint makes the process download and install code, so it must be
+// unreachable from the network even when the server is bound to a routable
+// address. Binding to loopback is the deployment default, not a guarantee.
+func TestAdminCheckIsLoopbackOnly(t *testing.T) {
+	called := 0
+	h := testServer(t, WithUpdater(
+		func() updater.Status { return updater.Status{Enabled: true} },
+		func(context.Context) (string, error) { called++; return "up to date", nil },
+	))
+
+	post := func(remoteAddr string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/admin/check", nil)
+		req.RemoteAddr = remoteAddr
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := post("127.0.0.1:54321"); rec.Code != http.StatusOK {
+		t.Errorf("loopback caller got %d, want %d", rec.Code, http.StatusOK)
+	}
+	if rec := post("[::1]:54321"); rec.Code != http.StatusOK {
+		t.Errorf("IPv6 loopback caller got %d, want %d", rec.Code, http.StatusOK)
+	}
+	if called != 2 {
+		t.Errorf("check ran %d times, want 2", called)
+	}
+
+	for _, remote := range []string{"203.0.113.7:443", "10.1.2.3:8080", "[2001:db8::1]:443"} {
+		rec := post(remote)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("caller %s got %d, want %d", remote, rec.Code, http.StatusForbidden)
+		}
+	}
+	if called != 2 {
+		t.Errorf("a non-loopback caller triggered an update check (%d calls)", called)
+	}
+}
+
+// With no updater wired up the route must not exist at all, rather than
+// existing and failing.
+func TestAdminCheckAbsentWithoutUpdater(t *testing.T) {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/admin/check", nil)
+	req.RemoteAddr = "127.0.0.1:54321"
+	testServer(t).ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusNotFound)
+	}
+}
+
+func TestHealthOmitsUpdateSectionWhenUnavailable(t *testing.T) {
+	rec := get(t, testServer(t), "/health")
+	if strings.Contains(rec.Body.String(), `"update"`) {
+		t.Errorf("health reports an update section with no updater wired up: %s", rec.Body.String())
+	}
+}
+
+func TestHealthIncludesUpdateStatus(t *testing.T) {
+	h := testServer(t, WithUpdater(
+		func() updater.Status {
+			return updater.Status{Enabled: true, Source: "github:jefffroman/tavernator", LatestSeenVersion: "2026.07.19.1"}
+		},
+		func(context.Context) (string, error) { return "", nil },
+	))
+
+	var got Health
+	if err := json.Unmarshal(get(t, h, "/health").Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Update == nil {
+		t.Fatal("health has no update section")
+	}
+	if got.Update.LatestSeenVersion != "2026.07.19.1" {
+		t.Errorf("latest_seen_version = %q, want 2026.07.19.1", got.Update.LatestSeenVersion)
 	}
 }
 

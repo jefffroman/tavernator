@@ -20,6 +20,56 @@ func TestDefaultConfigIsValid(t *testing.T) {
 	}
 }
 
+// A fork rebuilds with its own signing key; the release feed must ride along on
+// the same build so forking is one operation rather than a build plus a config
+// file pushed to every client before it first runs.
+func TestForkDefaultsAreLinkTimeOverridable(t *testing.T) {
+	origRepo, origURL := defaultRepo, defaultAPIBaseURL
+	t.Cleanup(func() { defaultRepo, defaultAPIBaseURL = origRepo, origURL })
+
+	defaultRepo = "their-org/tavernator"
+	defaultAPIBaseURL = "https://ghe.their-org.com/api/v3"
+
+	c := Default()
+	if c.Repo != "their-org/tavernator" {
+		t.Errorf("Repo = %q, want the stamped fork value", c.Repo)
+	}
+	if c.APIBaseURL != "https://ghe.their-org.com/api/v3" {
+		t.Errorf("APIBaseURL = %q, want the stamped fork value", c.APIBaseURL)
+	}
+	if err := c.Validate(); err != nil {
+		t.Errorf("a stamped fork config failed validation: %v", err)
+	}
+}
+
+// A malformed stamp must fail loudly at first start rather than leaving the
+// client quietly pointed at nothing.
+func TestMalformedStampIsRejected(t *testing.T) {
+	orig := defaultRepo
+	t.Cleanup(func() { defaultRepo = orig })
+
+	defaultRepo = "not-a-repo-path"
+	if err := Default().Validate(); err == nil {
+		t.Error("Validate() = nil for a malformed stamped repo, want an error")
+	}
+}
+
+// A fresh install must be usable without a config file: the stamped defaults are
+// what it starts out pointing at.
+func TestFirstRunUsesStampedDefaults(t *testing.T) {
+	origRepo := defaultRepo
+	t.Cleanup(func() { defaultRepo = origRepo })
+	defaultRepo = "their-org/tavernator"
+
+	c, _, err := LoadOrCreate(tempPath(t))
+	if err != nil {
+		t.Fatalf("LoadOrCreate() = %v, want nil", err)
+	}
+	if c.Repo != "their-org/tavernator" {
+		t.Errorf("Repo = %q, want the stamped fork value on first run", c.Repo)
+	}
+}
+
 func TestLoadOrCreateWritesDefaultsWhenMissing(t *testing.T) {
 	path := tempPath(t)
 

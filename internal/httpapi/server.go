@@ -3,11 +3,14 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"time"
 
 	"github.com/jefffroman/tavernator/internal/tavern"
+	"github.com/jefffroman/tavernator/internal/updater"
 	"github.com/jefffroman/tavernator/internal/wordlist"
 )
 
@@ -17,6 +20,9 @@ type Server struct {
 	store   *wordlist.Store
 	started time.Time
 	now     func() time.Time
+
+	updateStatus func() updater.Status
+	checkNow     func(context.Context) (string, error)
 }
 
 // Option configures a Server.
@@ -25,6 +31,16 @@ type Option func(*Server)
 // WithClock overrides the time source, for tests that assert on uptime.
 func WithClock(now func() time.Time) Option {
 	return func(s *Server) { s.now = now }
+}
+
+// WithUpdater exposes update state on /health and enables the admin check
+// endpoint. Omitted when self-update is disabled or unavailable, in which case
+// /health simply reports no update section.
+func WithUpdater(status func() updater.Status, checkNow func(context.Context) (string, error)) Option {
+	return func(s *Server) {
+		s.updateStatus = status
+		s.checkNow = checkNow
+	}
 }
 
 // New returns a Server drawing names from gen and reporting on store.
@@ -50,6 +66,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 
+	if s.checkNow != nil {
+		mux.HandleFunc("POST /admin/check", s.handleAdminCheck)
+	}
+
 	return mux
 }
 
@@ -66,6 +86,42 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok\n"))
+}
+
+// handleAdminCheck forces an immediate update check.
+//
+// It exists so a demonstration or an integration test can trigger the update
+// path deterministically instead of sleeping out a poll interval — which is the
+// difference between a reliable end-to-end test and a flaky one.
+//
+// Restricted to loopback: this endpoint causes the process to download and
+// install code, so it must not be reachable from the network even when the
+// server is bound to a routable address.
+func (s *Server) handleAdminCheck(w http.ResponseWriter, r *http.Request) {
+	if !isLoopback(r.RemoteAddr) {
+		http.Error(w, "admin endpoints are loopback-only", http.StatusForbidden)
+		return
+	}
+
+	decision, err := s.checkNow(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, struct {
+			Error string `json:"error"`
+		}{err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Decision string `json:"decision"`
+	}{decision})
+}
+
+func isLoopback(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
