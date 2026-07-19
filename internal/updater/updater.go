@@ -106,6 +106,11 @@ type Options struct {
 	// comes up can be rolled back. Nil skips that record, which means a failed
 	// update would not self-heal.
 	Probation *probation.Store
+
+	// Watchdog starts a detached supervisor from the previous binary, to revert
+	// a successor that never reports itself healthy. Nil leaves recovery to the
+	// attempt counter, which is slower but still eventual.
+	Watchdog func(expectVersion string) error
 }
 
 // Updater polls the release feed and decides what to do about what it finds.
@@ -125,6 +130,7 @@ type Updater struct {
 	store     *wordlist.Store
 	builtAt   time.Time
 	probation *probation.Store
+	watchdog  func(string) error
 
 	// applying is the in-process single-flight guard for Apply.
 	applying atomic.Bool
@@ -186,6 +192,7 @@ func New(opts Options) (*Updater, error) {
 		store:     opts.Store,
 		builtAt:   opts.BuiltAt,
 		probation: opts.Probation,
+		watchdog:  opts.Watchdog,
 
 		rnd: opts.Rand,
 		status: Status{

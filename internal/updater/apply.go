@@ -163,6 +163,22 @@ func (u *Updater) applyCode(ctx context.Context, plan Plan, releaseLock func()) 
 		}
 	}
 
+	// Spawn a watchdog from the binary just moved aside — the version known to
+	// work, since it is the one running this code. It waits to see the successor
+	// report itself healthy and restores this one if it never does. That is the
+	// only cover for a successor that dies before it can record anything, when
+	// no process is left to notice.
+	//
+	// Failure to spawn it is not fatal. The update is already installed, and
+	// refusing to restart would leave old code running against a new binary on
+	// disk. It costs the fastest recovery path, not recovery itself.
+	if u.watchdog != nil {
+		if err := u.watchdog(plan.CodeVersion.String()); err != nil {
+			u.log.Warn("could not start the watchdog; recovery will rely on the attempt counter",
+				"error", err)
+		}
+	}
+
 	u.log.Info("installed update",
 		"version", plan.CodeVersion,
 		"data_version", plan.DataVersion,

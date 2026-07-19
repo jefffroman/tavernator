@@ -13,7 +13,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -29,6 +31,7 @@ import (
 	"github.com/jefffroman/tavernator/internal/updater"
 	"github.com/jefffroman/tavernator/internal/verify"
 	"github.com/jefffroman/tavernator/internal/version"
+	"github.com/jefffroman/tavernator/internal/watchdog"
 	"github.com/jefffroman/tavernator/internal/wordlist"
 )
 
@@ -56,8 +59,21 @@ func run(args []string, stdout, stderr io.Writer) error {
 	configPath := fs.String("config", "", "path to config file (default: per-user config dir)")
 	addr := fs.String("addr", "", "address to serve on (overrides listen_addr from config)")
 
+	// Watchdog mode. Started from the previous binary just before an update
+	// restarts, to revert a successor that never reports itself healthy.
+	watchdogMode := fs.Bool("watchdog", false, "supervise an update and revert it if it never becomes healthy")
+	wdExpect := fs.String("expect", "", "watchdog: the version being proved")
+	wdDir := fs.String("install-dir", "", "watchdog: the installation to supervise")
+	wdExe := fs.String("exe-name", "", "watchdog: the installed binary's filename")
+	wdDeadline := fs.Duration("deadline", 0, "watchdog: how long to wait before reverting")
+
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	if *watchdogMode {
+		// Arguments after "--" are the ones to restart the restored binary with.
+		return runWatchdog(*wdDir, *wdExe, *wdExpect, *wdDeadline, fs.Args(), stderr)
 	}
 
 	info := version.Get()
@@ -145,7 +161,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 		httpapi.WithRestartInfo(inherited, proc.New().ZeroDowntime()),
 		httpapi.WithProbation(prob.State),
 	}
-	upd := buildUpdater(cfg, store, paths, prob, restarter, log)
+	upd := buildUpdater(cfg, store, paths, prob, restarter, os.Args[1:], log)
 	if upd != nil {
 		opts = append(opts, httpapi.WithUpdater(upd.Status, func(ctx context.Context) (string, error) {
 			// The check is synchronous — it is quick, and the caller wants the
@@ -294,6 +310,81 @@ func restartInto(
 		return fmt.Errorf("restart into %s: %w", binary, err)
 	}
 	return nil // unreachable: Restart does not return on success
+}
+
+// watchdogDeadline is how long the watchdog waits before concluding a version
+// never arrived.
+//
+// It is derived from the probe timeout rather than fixed, so the two cannot
+// drift apart. A healthy version promotes within one probe timeout, and an
+// unhealthy one reverts itself at that same deadline — so by the time the
+// watchdog wakes, either outcome is already recorded and it stands down. It
+// therefore only ever acts when a process never got far enough to decide for
+// itself, which is precisely the case it exists for.
+func watchdogDeadline(probeTimeout time.Duration) time.Duration { return 2 * probeTimeout }
+
+// runWatchdog is the entry point for the supervising process.
+func runWatchdog(installDir, exeName, expect string, deadline time.Duration, appArgs []string, stderr io.Writer) error {
+	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo})).
+		With("component", "watchdog")
+
+	if installDir == "" || expect == "" || deadline <= 0 {
+		return errors.New("watchdog requires -install-dir, -expect and -deadline")
+	}
+	if exeName == "" {
+		exeName = install.ExeName()
+	}
+
+	outcome, err := watchdog.Run(context.Background(), watchdog.Config{
+		InstallDir: installDir,
+		ExeName:    exeName,
+		Expect:     expect,
+		Deadline:   deadline,
+		AppArgs:    appArgs,
+		Log:        log,
+		Start: func(binary string, args []string) error {
+			return proc.Spawn().Restart(context.Background(), proc.Spec{Path: binary, Args: args})
+		},
+	})
+	if err != nil {
+		return err
+	}
+	log.Info("watchdog finished", "outcome", outcome)
+	return nil
+}
+
+// spawnWatchdog returns the hook the updater calls just before restarting.
+//
+// The watchdog runs from paths.Backup, which at that moment is the binary this
+// very process is executing — the version known to work, because it is the one
+// making the decision. That also means it is guaranteed to understand the
+// watchdog flags, which a merely-older binary might not.
+func spawnWatchdog(paths install.Paths, probeTimeout time.Duration, appArgs []string, log *slog.Logger) func(string) error {
+	return func(expect string) error {
+		deadline := watchdogDeadline(probeTimeout)
+
+		args := []string{
+			"--watchdog",
+			"--expect", expect,
+			"--install-dir", paths.Dir,
+			"--exe-name", filepath.Base(paths.Current),
+			"--deadline", deadline.String(),
+			"--",
+		}
+		args = append(args, appArgs...)
+
+		cmd := exec.Command(paths.Backup, args...)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if err := cmd.Start(); err != nil {
+			return fmt.Errorf("start watchdog: %w", err)
+		}
+		// It must outlive this process, which is about to be replaced.
+		if err := cmd.Process.Release(); err != nil {
+			return fmt.Errorf("detach watchdog: %w", err)
+		}
+		log.Info("watchdog spawned", "expect", expect, "deadline", deadline)
+		return nil
+	}
 }
 
 // proveOrRevert probes this version and, if it cannot serve, restores the
@@ -539,6 +630,7 @@ func buildUpdater(
 	paths install.Paths,
 	prob *probation.Store,
 	restarter updater.Restarter,
+	appArgs []string,
 	log *slog.Logger,
 ) *updater.Updater {
 	switch {
@@ -606,6 +698,7 @@ func buildUpdater(
 		BuiltAt:       builtAt(log),
 		Probation:     prob,
 		Blacklist:     prob.Blacklist,
+		Watchdog:      spawnWatchdog(paths, cfg.ProbeTimeout.Duration(), appArgs, log),
 	})
 	if err != nil {
 		log.Error("self-update unavailable", "error", err)

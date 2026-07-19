@@ -212,11 +212,17 @@ func (s *Store) Fail(version, reason string) error {
 	if s.state.FailedVersions == nil {
 		s.state.FailedVersions = map[string]Failure{}
 	}
+	// Every failure must advance the count, even when the version never got far
+	// enough to record a start of its own.
+	//
+	// That is the watchdog's case exactly: a successor that dies before running
+	// any of this code leaves Attempts at zero, so taking the maximum alone
+	// would record one failure, then one again, and again — never reaching the
+	// threshold, and reinstalling the same broken release forever. Incrementing
+	// makes each failure count whether or not the version lived long enough to
+	// count it itself.
 	f := s.state.FailedVersions[version]
-	f.Attempts = max(f.Attempts, s.state.Attempts)
-	if f.Attempts == 0 {
-		f.Attempts = 1
-	}
+	f.Attempts = max(f.Attempts+1, s.state.Attempts)
 	f.LastError = reason
 	f.At = s.now().UTC().Format(time.RFC3339)
 	s.state.FailedVersions[version] = f

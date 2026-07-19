@@ -54,6 +54,8 @@ type harness struct {
 	configPath string
 	logPath    string
 
+	configOverrides map[string]any
+
 	cmd *exec.Cmd
 }
 
@@ -103,6 +105,13 @@ func freePort(t *testing.T) string {
 	return port
 }
 
+// overrideConfig rewrites the config with the given keys replaced.
+func (h *harness) overrideConfig(overrides map[string]any) {
+	h.t.Helper()
+	h.configOverrides = overrides
+	h.writeConfig()
+}
+
 func (h *harness) writeConfig() {
 	h.t.Helper()
 	h.configPath = filepath.Join(h.dir, "config.json")
@@ -119,6 +128,10 @@ func (h *harness) writeConfig() {
 		"drain_timeout":       "5s",
 		"max_update_attempts": 2,
 	}
+	for k, v := range h.configOverrides {
+		cfg[k] = v
+	}
+
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		h.t.Fatal(err)
@@ -560,6 +573,38 @@ func (h *harness) writeState(st probation.State) {
 	if err := os.WriteFile(filepath.Join(h.install, "state.json"), append(b, '\n'), 0o644); err != nil {
 		h.t.Fatal(err)
 	}
+}
+
+// tryReadState reads the probation state if it exists yet.
+func (h *harness) tryReadState() (probation.State, bool) {
+	raw, err := os.ReadFile(filepath.Join(h.install, "state.json"))
+	if err != nil {
+		return probation.State{}, false
+	}
+	var st probation.State
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return probation.State{}, false
+	}
+	return st, true
+}
+
+// waitForBlacklist polls until a version has been recorded as failed.
+//
+// This is the signal that a rollback actually happened. Waiting on the running
+// version instead would be useless here: the client is already back on the old
+// one before the update starts, so that assertion passes before anything has
+// occurred.
+func (h *harness) waitForBlacklist(codeVersion string, within time.Duration) probation.State {
+	h.t.Helper()
+	deadline := time.Now().Add(within)
+	for time.Now().Before(deadline) {
+		if st, ok := h.tryReadState(); ok && st.FailedVersions[codeVersion].Attempts > 0 {
+			return st
+		}
+		time.Sleep(pollInterval)
+	}
+	h.t.Fatalf("%s was never recorded as failed within %s\n%s", codeVersion, within, h.logs())
+	return probation.State{}
 }
 
 // readState reads the probation state back off disk.

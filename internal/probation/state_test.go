@@ -175,6 +175,33 @@ func TestFailBlacklistsAndClears(t *testing.T) {
 	}
 }
 
+// A version that dies before recording a start of its own — the watchdog's
+// case — still has to reach the blacklist threshold, or it is reinstalled and
+// reverted forever.
+func TestFailAdvancesEvenWhenTheVersionNeverStarted(t *testing.T) {
+	s, _ := openTemp(t)
+
+	const maxAttempts = 2
+	for round := 1; round <= maxAttempts; round++ {
+		// Begin leaves Attempts at zero: the successor never ran our code, so
+		// nothing incremented it.
+		if err := s.Begin("2026.07.18.1", "2026.07.19.1", false); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Fail("2026.07.19.1", "never reported itself healthy"); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.Blacklist()["2026.07.19.1"]; got != round {
+			t.Fatalf("after %d failures the blacklist records %d attempts, want %d", round, got, round)
+		}
+	}
+
+	if got := s.Blacklist()["2026.07.19.1"]; got < maxAttempts {
+		t.Errorf("blacklist records %d attempts after %d failures; the version would be retried forever",
+			got, maxAttempts)
+	}
+}
+
 // The blacklist is what stops a broken release being reinstalled on every poll.
 func TestBlacklistSurvivesReopen(t *testing.T) {
 	s, path := openTemp(t)
