@@ -1,10 +1,11 @@
 // Package proc replaces the running process with a new binary.
 //
-// This is deliberately behind an interface. Phase 5 ships the simplest thing
-// that works everywhere — spawn a detached child and exit — so the end-to-end
-// update path can be proven before the platform-specific work begins. Phase 6
-// replaces the POSIX implementation with an execve that inherits the listening
-// socket, and nothing above this package changes.
+// Two implementations, chosen by build tag. POSIX uses execve, which preserves
+// the pid and carries the listening socket across on an inherited descriptor.
+// Windows has no execve, so it spawns a successor and exits, leaving a brief
+// window where the port is unbound.
+//
+// The interface exists so nothing above this package has to know which it got.
 package proc
 
 import (
@@ -22,9 +23,9 @@ type Spec struct {
 	Args []string
 	// Env is appended to the current environment.
 	Env []string
-	// Inherit holds file descriptors to pass to the new process — the listening
-	// socket, so it survives the swap. Honoured only where the platform can do
-	// it; ignored by the spawn-and-exit implementation.
+	// Inherit holds descriptors that must survive the swap — the listening
+	// socket. They must already have close-on-exec cleared; netx.Handoff does
+	// that. Ignored by implementations that cannot pass descriptors.
 	Inherit []*os.File
 }
 
@@ -40,14 +41,15 @@ type Restarter interface {
 	ZeroDowntime() bool
 }
 
-// New returns the restarter for this platform.
-func New() Restarter { return spawnRestarter{} }
-
-// spawnRestarter starts a detached copy and exits.
+// Spawn returns a restarter that starts a successor and exits.
 //
-// The port is unbound between the parent releasing it and the child binding it.
-// That gap is the reason Phase 6 exists on POSIX, and the reason Windows keeps a
-// documented limitation.
+// This is the Windows implementation, and the fallback anywhere the socket
+// handoff is unavailable — an unexpected listener type, or a descriptor the
+// kernel refuses to duplicate. Falling back costs a sub-second gap; refusing to
+// restart would leave the old code running against a new binary on disk, which
+// is worse.
+func Spawn() Restarter { return spawnRestarter{} }
+
 type spawnRestarter struct{}
 
 func (spawnRestarter) Restart(_ context.Context, s Spec) error {
@@ -59,9 +61,7 @@ func (spawnRestarter) Restart(_ context.Context, s Spec) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start %s: %w", s.Path, err)
 	}
-	// Release rather than Wait: the child must outlive this process, and holding
-	// it as a child would mean exiting here leaves it reparented mid-startup
-	// with a parent that is about to vanish anyway.
+	// Release rather than Wait: the successor must outlive this process.
 	if err := cmd.Process.Release(); err != nil {
 		return fmt.Errorf("detach %s: %w", s.Path, err)
 	}

@@ -23,6 +23,18 @@ type Server struct {
 
 	updateStatus func() updater.Status
 	checkNow     func(context.Context) (string, error)
+
+	listenerInherited   bool
+	zeroDowntimeRestart bool
+}
+
+// WithRestartInfo records how this process got its socket and what the next
+// restart will be able to do, both of which are reported on /health.
+func WithRestartInfo(listenerInherited, zeroDowntime bool) Option {
+	return func(s *Server) {
+		s.listenerInherited = listenerInherited
+		s.zeroDowntimeRestart = zeroDowntime
+	}
 }
 
 // Option configures a Server.

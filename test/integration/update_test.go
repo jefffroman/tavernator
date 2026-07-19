@@ -5,6 +5,7 @@ package integration
 import (
 	"crypto/ed25519"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -41,8 +42,29 @@ func TestSelfUpdateReplacesTheRunningProcess(t *testing.T) {
 	h.triggerCheck()
 
 	after := h.waitForVersion(v2, 30*time.Second)
-	if after.PID == before.PID {
-		t.Errorf("pid unchanged at %d; the process was not actually replaced", after.PID)
+
+	// How the process was replaced differs by platform, and the pid is the
+	// evidence. POSIX uses execve: same process, same pid, new program, with the
+	// listening socket carried across on an inherited descriptor — so a changed
+	// pid there would mean the handoff silently fell back to spawn-and-exit.
+	// Windows has no execve and must spawn a successor, so its pid necessarily
+	// changes.
+	if runtime.GOOS == "windows" {
+		if after.PID == before.PID {
+			t.Errorf("pid unchanged at %d; the process was not replaced", after.PID)
+		}
+	} else {
+		if after.PID != before.PID {
+			t.Errorf("pid changed %d -> %d; the socket handoff fell back to spawn-and-exit "+
+				"instead of exec'ing in place", before.PID, after.PID)
+		}
+		if !after.ListenerInherited {
+			t.Error("the new version did not inherit its listening socket; " +
+				"the port was unbound across the restart")
+		}
+		if !after.ZeroDowntimeRestart {
+			t.Error("zero_downtime_restart is false on a platform that supports the handoff")
+		}
 	}
 
 	// The previous binary is retained at a fixed path so a rollback never has to

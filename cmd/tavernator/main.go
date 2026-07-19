@@ -20,6 +20,7 @@ import (
 	"github.com/jefffroman/tavernator/internal/config"
 	"github.com/jefffroman/tavernator/internal/httpapi"
 	"github.com/jefffroman/tavernator/internal/install"
+	"github.com/jefffroman/tavernator/internal/netx"
 	"github.com/jefffroman/tavernator/internal/proc"
 	"github.com/jefffroman/tavernator/internal/release"
 	"github.com/jefffroman/tavernator/internal/release/github"
@@ -120,7 +121,12 @@ func run(args []string, stdout, stderr io.Writer) error {
 	restartCh := make(chan string, 1)
 	restarter := &chanRestarter{ch: restartCh, log: log}
 
-	opts := []httpapi.Option{}
+	ln, inherited, err := netx.Listen(listenAddr)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", listenAddr, err)
+	}
+
+	opts := []httpapi.Option{httpapi.WithRestartInfo(inherited, proc.New().ZeroDowntime())}
 	upd := buildUpdater(cfg, store, paths, restarter, log)
 	if upd != nil {
 		opts = append(opts, httpapi.WithUpdater(upd.Status, func(ctx context.Context) (string, error) {
@@ -157,11 +163,6 @@ func run(args []string, stdout, stderr io.Writer) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	ln, err := net.Listen("tcp", listenAddr)
-	if err != nil {
-		return fmt.Errorf("listen on %s: %w", listenAddr, err)
-	}
-
 	if upd != nil {
 		go upd.Run(ctx)
 	}
@@ -173,6 +174,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 		"data_version", lists.Version,
 		"combinations", lists.Combinations(),
 		"addr", ln.Addr().String(),
+		"listener_inherited", inherited,
 		"config", *configPath,
 		"updates_enabled", cfg.UpdatesEnabled,
 	)
@@ -195,7 +197,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 
 	case binary := <-restartCh:
 		// An update has been installed and this process should become it.
-		return restartInto(binary, httpServer, cfg.DrainTimeout.Duration(), log)
+		return restartInto(binary, httpServer, ln, listenAddr, cfg.DrainTimeout.Duration(), log)
 
 	case <-ctx.Done():
 		// Stop trapping signals so a second interrupt kills the process
@@ -215,26 +217,55 @@ func run(args []string, stdout, stderr io.Writer) error {
 
 // restartInto drains the server and replaces this process with binary.
 //
-// It does not return on success. Draining first matters: replacing the process
-// severs every goroutine instantly, so in-flight responses would be cut
-// mid-write. Phase 6 will take a duplicate of the listening socket before this
-// drain, so the port stays bound across the handover on POSIX.
-func restartInto(binary string, srv *http.Server, drain time.Duration, log *slog.Logger) error {
-	log.Info("restarting into new version", "binary", binary, "drain", drain)
+// It does not return on success. The ordering here is load-bearing:
+//
+//  1. Duplicate the listening socket. This must precede the drain, because
+//     Shutdown closes the listener — and with it the socket and everything
+//     queued behind it — unless something else still holds a reference.
+//  2. Drain. Replacing the process severs every goroutine instantly, so
+//     in-flight responses would otherwise be cut mid-write.
+//  3. Exec. The duplicate keeps the port bound throughout, so connections
+//     arriving during the drain wait in the accept queue and are served by the
+//     new process rather than refused.
+func restartInto(
+	binary string,
+	srv *http.Server,
+	ln net.Listener,
+	listenAddr string,
+	drain time.Duration,
+	log *slog.Logger,
+) error {
+	restarter := proc.New()
+	spec := proc.Spec{Path: binary, Args: os.Args[1:]}
+
+	handoff, env, err := netx.Handoff(ln, listenAddr)
+	if err != nil {
+		// No handoff available. Fall back to spawn-and-exit and accept the gap:
+		// refusing to restart would leave old code running against a new binary
+		// on disk, which is worse than a moment of refused connections.
+		log.Warn("socket handoff unavailable; the port will be briefly unbound",
+			"error", err)
+		restarter = proc.Spawn()
+	} else {
+		spec.Env = env
+		spec.Inherit = []*os.File{handoff}
+		// Only reached if the restart fails; on success exec never returns.
+		defer handoff.Close()
+	}
+
+	log.Info("restarting into new version",
+		"binary", binary,
+		"drain", drain,
+		"zero_downtime", restarter.ZeroDowntime(),
+	)
 
 	drainCtx, cancel := context.WithTimeout(context.Background(), drain)
 	defer cancel()
 	if err := srv.Shutdown(drainCtx); err != nil {
-		// Worth saying, not worth aborting: the update is installed either way,
-		// and refusing to restart would leave the old code running against a new
-		// binary on disk.
 		log.Warn("draining before restart timed out", "error", err)
 	}
 
-	if err := proc.New().Restart(context.Background(), proc.Spec{
-		Path: binary,
-		Args: os.Args[1:],
-	}); err != nil {
+	if err := restarter.Restart(context.Background(), spec); err != nil {
 		return fmt.Errorf("restart into %s: %w", binary, err)
 	}
 	return nil // unreachable: Restart does not return on success

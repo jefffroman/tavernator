@@ -25,6 +25,14 @@ type Health struct {
 	StartedAt string `json:"started_at"`
 	UptimeSec int64  `json:"uptime_seconds"`
 
+	// ListenerInherited reports that this process adopted its socket from a
+	// predecessor rather than binding fresh — that is, it arrived by update
+	// rather than by launch. ZeroDowntimeRestart reports whether the next
+	// restart can do the same. The platform difference is stated here rather
+	// than left for someone to discover.
+	ListenerInherited   bool `json:"listener_inherited"`
+	ZeroDowntimeRestart bool `json:"zero_downtime_restart"`
+
 	// Update is absent when self-update is unavailable — a development build,
 	// or one without a trust root compiled in.
 	Update *updater.Status `json:"update,omitempty"`
@@ -33,12 +41,14 @@ type Health struct {
 func (s *Server) health() Health {
 	lists := s.store.Load()
 	h := Health{
-		Info:         version.Get(),
-		DataVersion:  lists.Version,
-		Combinations: lists.Combinations(),
-		PID:          os.Getpid(),
-		StartedAt:    s.started.UTC().Format(time.RFC3339),
-		UptimeSec:    int64(s.now().Sub(s.started).Seconds()),
+		Info:                version.Get(),
+		DataVersion:         lists.Version,
+		Combinations:        lists.Combinations(),
+		PID:                 os.Getpid(),
+		StartedAt:           s.started.UTC().Format(time.RFC3339),
+		UptimeSec:           int64(s.now().Sub(s.started).Seconds()),
+		ListenerInherited:   s.listenerInherited,
+		ZeroDowntimeRestart: s.zeroDowntimeRestart,
 	}
 	if s.updateStatus != nil {
 		st := s.updateStatus()
