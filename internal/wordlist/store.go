@@ -2,7 +2,9 @@ package wordlist
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
+	"os"
 	"sync/atomic"
 )
 
@@ -50,6 +52,38 @@ func Defaults() (*Lists, error) {
 		return nil, fmt.Errorf("embedded default word lists are invalid: %w", err)
 	}
 	return l, nil
+}
+
+// LoadFirst builds a Store from the first of paths that parses, falling back to
+// the embedded defaults.
+//
+// Falling back rather than failing is the point. A client whose data file is
+// corrupt should keep generating names and complain, not refuse to start: these
+// are machines nobody can reach to fix. The retained previous file is tried
+// before the defaults so a bad data release degrades to the last known-good
+// vocabulary rather than all the way back to what shipped with the binary.
+//
+// usedPath is the file that was accepted, or "" when the embedded defaults were.
+// rejected describes candidates that existed but could not be used, so the
+// caller can say what went wrong instead of silently serving something else.
+func LoadFirst(paths ...string) (s *Store, usedPath string, rejected []error, err error) {
+	for _, path := range paths {
+		lists, parseErr := ParseFile(path)
+		switch {
+		case parseErr == nil:
+			return NewStore(lists), path, rejected, nil
+		case errors.Is(parseErr, os.ErrNotExist):
+			// Ordinary on a fresh install; not worth reporting.
+		default:
+			rejected = append(rejected, parseErr)
+		}
+	}
+
+	store, err := NewStoreFromDefaults()
+	if err != nil {
+		return nil, "", rejected, err
+	}
+	return store, "", rejected, nil
 }
 
 // Load returns the active lists. Never nil for a Store built by this package.

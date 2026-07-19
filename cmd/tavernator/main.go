@@ -497,30 +497,21 @@ func runSelfCheck(stdout io.Writer, info version.Info) error {
 	return nil
 }
 
-// loadWordLists prefers the installed data artifact, falling back to the
-// embedded defaults.
-//
-// Falling back rather than failing is deliberate: a client whose word list file
-// is corrupt should keep serving names and complain, not refuse to start. We
-// cannot reach these machines to fix them, so every failure mode should land on
-// "running and loud".
+// loadWordLists prefers the installed data artifact, then the retained previous
+// one, then the copy embedded in the binary.
 func loadWordLists(paths install.Paths, log *slog.Logger) (*wordlist.Store, error) {
-	for _, candidate := range []struct{ label, path string }{
-		{"installed", paths.Data},
-		{"previous", paths.DataBackup},
-	} {
-		lists, err := wordlist.ParseFile(candidate.path)
-		switch {
-		case err == nil:
-			log.Info("loaded word lists", "source", candidate.label, "version", lists.Version)
-			return wordlist.NewStore(lists), nil
-		case errors.Is(err, os.ErrNotExist):
-			// Ordinary on a fresh install; nothing to report.
-		default:
-			log.Warn("word lists unusable, falling back", "source", candidate.label, "error", err)
-		}
+	store, used, rejected, err := wordlist.LoadFirst(paths.Data, paths.DataBackup)
+	if err != nil {
+		return nil, err
 	}
-	return wordlist.NewStoreFromDefaults()
+	for _, problem := range rejected {
+		log.Warn("word lists unusable, falling back", "error", problem)
+	}
+	if used == "" {
+		used = "embedded defaults"
+	}
+	log.Info("loaded word lists", "source", used, "version", store.Load().Version)
+	return store, nil
 }
 
 // builtAt parses the link-time build stamp, which arms the build-regression

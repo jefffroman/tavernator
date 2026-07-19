@@ -266,6 +266,121 @@ func (h *harness) publishSignedBy(priv ed25519.PrivateKey, codeVersion, binaryPa
 	h.publish(codeVersion, "2026.07.12.1", binaryPath, nil)
 }
 
+// publishDataOnly publishes a release that changes only the word lists.
+//
+// The code version is unchanged and its artifacts point at the binary already
+// installed, which is what lets the two version streams move independently. The
+// release tag advances, so the client still notices it.
+func (h *harness) publishDataOnly(tag, codeVersion, dataVersion string, lists *wordlist.Lists, binaryPath string) {
+	h.t.Helper()
+
+	binary, err := os.ReadFile(binaryPath)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	lists.Version = dataVersion
+	data, err := json.Marshal(lists)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+
+	m := &release.Manifest{
+		Schema:      release.ManifestSchema,
+		CodeVersion: codeVersion,
+		DataVersion: dataVersion,
+		ReleasedAt:  mustDate(h.t, tag),
+		BuiltAt:     mustDate(h.t, tag),
+		DataSchema:  wordlist.SchemaMin,
+		Code: map[string]release.Artifact{
+			version.Platform(): {
+				Name:   "tavernator",
+				URL:    h.server.AssetURL("tavernator"),
+				SHA256: sha256Hex(h.t, binary),
+				Size:   int64(len(binary)),
+			},
+		},
+		Data: release.Artifact{
+			Name:   "wordlists.json",
+			URL:    h.server.AssetURL("wordlists-" + dataVersion + ".json"),
+			SHA256: sha256Hex(h.t, data),
+			Size:   int64(len(data)),
+		},
+	}
+
+	raw, err := json.Marshal(m)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+
+	h.server.SetAsset("tavernator", binary)
+	h.server.SetAsset("wordlists-"+dataVersion+".json", data)
+	h.server.SetRelease("v"+tag, raw, []byte(verify.EncodeSignature(ed25519.Sign(h.priv, raw))))
+}
+
+// writeWordLists installs a data file directly, for tests that need a
+// particular vocabulary already in place.
+func (h *harness) writeWordLists(name, dataVersion string, adjectives, nouns []string) {
+	h.t.Helper()
+	b, err := json.Marshal(wordlist.Lists{
+		Schema:     wordlist.SchemaMin,
+		Version:    dataVersion,
+		Adjectives: adjectives,
+		Nouns:      nouns,
+	})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.install, name), b, 0o644); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// name asks the running server to generate one tavern name.
+func (h *harness) name() string {
+	h.t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.url("/name"), nil)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		h.t.Fatalf("generating a name: %v\n%s", err, h.logs())
+	}
+	defer resp.Body.Close()
+
+	var out struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		h.t.Fatal(err)
+	}
+	return out.Name
+}
+
+// waitForDataVersion polls until the serving process reports dataVersion.
+func (h *harness) waitForDataVersion(dataVersion string, within time.Duration) httpapi.Health {
+	h.t.Helper()
+	deadline := time.Now().Add(within)
+	var last string
+	for time.Now().Before(deadline) {
+		got, err := h.health()
+		if err == nil {
+			last = got.DataVersion
+			if got.DataVersion == dataVersion {
+				return got
+			}
+		}
+		time.Sleep(pollInterval)
+	}
+	h.t.Fatalf("server never reported data version %s within %s (last seen %q)\n%s",
+		dataVersion, within, last, h.logs())
+	return httpapi.Health{}
+}
+
 func (h *harness) defaultWordLists(dataVersion string) []byte {
 	h.t.Helper()
 	lists, err := wordlist.Defaults()
