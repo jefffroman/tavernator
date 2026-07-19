@@ -16,6 +16,17 @@ update. That is the correct default for a development binary.
 Clients trust a **set** of keys so rotation is a routine operation rather than a
 fleet-bricking event. See [releasing.md](releasing.md#key-rotation).
 
+## Two tools, two audiences
+
+`tavernator-sign` takes the private key and only signs. `tavernator-verify` takes
+no secret, carries the public key compiled in, and only verifies — it is the one
+published with releases and handed to users.
+
+They were once a single binary with a `-verify` flag. Splitting them was worth
+doing: one takes the secret that controls every deployed client and the other is
+meant for strangers, and a tool that did both left a reader having to work out
+which mode wanted which key.
+
 ## Verify before parse
 
 The signature is checked over the raw manifest bytes **before those bytes are

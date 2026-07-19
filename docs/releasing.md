@@ -174,6 +174,7 @@ a location, and a fork need not change it. See
 ```
 manifest.json                     the signed root
 manifest.json.sig                 ed25519, base64
+tavernator-verify_<os>_<arch>     verifier, public key compiled in
 tavernator_linux_amd64
 tavernator_linux_arm64
 tavernator_darwin_amd64           ad-hoc code-signed

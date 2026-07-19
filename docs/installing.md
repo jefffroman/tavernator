@@ -68,46 +68,64 @@ xattr -d com.apple.quarantine tavernator_darwin_arm64
 
 ## Verify what you downloaded
 
+Each release ships a verifier for every platform. Take the one matching your
+binary:
+
+```sh
+curl -fsSLO "$BASE/tavernator-verify_darwin_arm64"
+chmod +x tavernator-verify_darwin_arm64
+
+curl -fsSLO "$BASE/manifest.json"
+curl -fsSLO "$BASE/manifest.json.sig"
+
+./tavernator-verify_darwin_arm64 -artifact tavernator_darwin_arm64
+```
+
+```
+trusted key: 6f1602a313f1838e6d5326cd95e3a92e3d5ae376da7c8d2c350e7417011478df
+signature:   OK   code 2026.07.19.4, data 2026.07.19.1, 5 platforms
+artifact:    OK   tavernator_darwin_arm64 is the darwin/arm64 build of 2026.07.19.4
+```
+
+It exits non-zero if either check fails. The trust root is compiled into it, so
+there is no key to paste, and it searches the manifest for your file's digest
+rather than making you work out your own platform key first.
+
+### Compare the key
+
+**A verifier downloaded from the release page cannot, by itself, prove the
+release page is honest.** Anyone able to replace the binary could replace the
+verifier too.
+
+That is what the printed key is for. Compare it against the one published in
+[the repository README](https://github.com/jefffroman/tavernator) and in this
+repository's git history — different paths, and ones an attacker would have to
+compromise separately:
+
+```
+6f1602a313f1838e6d5326cd95e3a92e3d5ae376da7c8d2c350e7417011478df
+```
+
+If those agree, the manifest was signed by the key this project publishes, and
+your download is the file that manifest declares.
+
+### Or just the checksums
+
 ```sh
 curl -fsSLO "$BASE/SHA256SUMS"
 shasum -a 256 --ignore-missing -c SHA256SUMS
 ```
 
-That proves the file is intact, not that it is ours: `SHA256SUMS` is served from
-the same place as the binary, so anyone who could replace one could replace both.
+Quicker, and enough to catch a corrupt download — but it proves only that the
+file is intact. `SHA256SUMS` is served from the same place as the binary and is
+not signed, so it says nothing about origin.
 
-The real check is the signature. `manifest.json` carries the digest of every
-artifact and is signed with the project's ed25519 key, so verifying that
-signature and then matching your file's digest against the manifest establishes
-authenticity as well as integrity:
+### Why only the first install
 
-```sh
-curl -fsSLO "$BASE/manifest.json"
-curl -fsSLO "$BASE/manifest.json.sig"
-
-# From a source checkout — see the note below.
-cd /path/to/tavernator
-go run ./cmd/tavernator-sign -verify -in ~/tavernator/manifest.json \
-  -pub 6f1602a313f1838e6d5326cd95e3a92e3d5ae376da7c8d2c350e7417011478df
-```
-
-Then compare your binary against what the manifest declares for your platform:
-
-```sh
-cd ~/tavernator
-python3 -c "import json;print(json.load(open('manifest.json'))['code']['darwin/arm64']['sha256'])"
-shasum -a 256 tavernator_darwin_arm64
-```
-
-**This step needs Go and a source checkout**, which is a lot to ask of someone
-who only wanted a binary. The verifier is not published as a release artifact;
-see [limitations.md](limitations.md#first-install-verification). If that is not
-practical, `SHA256SUMS` over HTTPS is the pragmatic fallback.
-
-It matters only for the *first* install. Every update after that is verified by
-the program itself, against a key compiled into the binary — see
-[security.md](security.md). The first one is the only one nothing has checked
-for you.
+Every update after this one is verified by the program itself, against the same
+key, before anything is swapped — see [security.md](security.md). The first
+install is the only one nothing has checked for you, which is why it is worth a
+minute by hand.
 
 ## Put it in place
 

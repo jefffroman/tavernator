@@ -45,20 +45,27 @@ real fix that is not.
 
 ## First-install verification
 
-Every update after the first is verified by the program itself, against a key
-compiled into the binary. The **first** install is the one nothing has checked,
-and verifying it by hand currently requires Go and a source checkout, because
-`tavernator-sign` is not published as a release artifact.
+Every update after the first is verified by the program itself. The **first**
+install is the one nothing has checked, so each release ships
+`tavernator-verify` for every platform, with the trust root compiled in — no Go
+toolchain, no source checkout, no key to paste. See
+[installing.md](installing.md#verify-what-you-downloaded).
 
-That is a lot to ask of someone who only wanted a binary, and it means most
-first installs will fall back to `SHA256SUMS` over HTTPS — which proves the
-download is intact but not that it is ours, since the checksums are served from
-the same place as the binary.
+What remains is the bootstrap problem, and it cannot be solved by shipping more
+things from the same place: **a verifier downloaded from the release page cannot
+prove the release page is honest.** Anyone able to replace the binary could
+replace the verifier alongside it.
 
-**The remedy not taken:** publish `tavernator-sign` alongside the release, or a
-one-line verify script with the public key inlined. Small, and it would close the
-one gap in the chain of trust that a user cannot close for themselves. It was
-scoped out rather than judged unnecessary.
+The verifier therefore prints the key it trusts, so it can be compared against
+the one published in the README and in git history — separate paths an attacker
+would have to compromise separately. That converts the question from "is this
+download intact" to "does this key match the one the project publishes
+elsewhere", which is a question a person can actually answer.
+
+**The remedy not taken:** a transparency log, or distribution through a channel
+with independent trust — a package manager, or a key published somewhere with
+its own signing chain. Both are real answers; both are well beyond this
+exercise.
 
 ## Install location
 

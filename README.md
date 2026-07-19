@@ -55,7 +55,7 @@ Full walkthrough: **[docs/updating.md](docs/updating.md)**
 
 | | |
 |---|---|
-| **Signed releases** | ed25519 over the manifest; public key compiled in. Verified before the bytes are parsed. [→](docs/security.md) |
+| **Signed releases** | ed25519 over the manifest; public key compiled in. Verified before the bytes are parsed. A verifier ships with each release so the first install can be checked too. [→](docs/security.md) |
 | **Downgrade refusal** | An old release's signature is genuine; replaying it must still fail. [→](docs/security.md#downgrade-and-replay) |
 | **Staged releases** | Publish early, dated forward; clients hold until the date. [→](docs/updating.md#staged-releases) |
 | **Server-clock embargo** | Eligibility keys off the release server's `Date`, never the client's clock. [→](docs/updating.md#why-the-servers-clock) |
@@ -102,8 +102,9 @@ claims above are checked.
 ```
 cmd/tavernator            the program
 cmd/tavernator-keygen     generate a signing key
-cmd/tavernator-sign       sign and verify a manifest
+cmd/tavernator-sign       sign a manifest (needs the private key)
 cmd/tavernator-manifest   build a release manifest
+cmd/tavernator-verify     check a download before running it (ships with releases)
 internal/updater          decide what to install, and do it
 internal/release          CalVer, manifests, the GitHub feed
 internal/verify           the trust root
