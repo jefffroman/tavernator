@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "version": "2026.07.19.1",
+  "adjectives": [
+    "Rusty", "Purple", "Gilded", "Drunken", "Crooked", "Salty", "Weary",
+    "Prancing", "Silver", "Broken", "Laughing", "Sleeping", "Wandering",
+    "Bloody", "Golden", "Thirsty", "Grinning", "Howling", "Velvet", "Iron",
+    "Whispering", "Merry", "Hollow", "Ember", "Frostbitten", "Cackling",
+    "Errant", "Brazen", "Winsome", "Sullen", "Dancing", "Mangy", "Reckless",
+    "Tipsy", "Copper", "Wayward", "Smouldering", "Stubborn", "Gallant",
+    "Moonlit"
+  ],
+  "nouns": [
+    "Tankard", "Dragon", "Griffin", "Anchor", "Boar", "Lantern", "Goblet",
+    "Stag", "Wyvern", "Cauldron", "Raven", "Badger", "Flagon", "Unicorn",
+    "Serpent", "Hearth", "Minotaur", "Barrel", "Thistle", "Kraken",
+    "Gargoyle", "Mermaid", "Antler", "Basilisk", "Pony", "Compass",
+    "Manticore", "Chalice", "Owlbear", "Spigot", "Direwolf", "Bellows",
+    "Phoenix", "Toad", "Harpy", "Cutlass", "Sphinx", "Millstone", "Wyrm",
+    "Cask"
+  ]
+}
