@@ -1,0 +1,12 @@
+# The exercise brief is private working material, not part of the deliverable.
+EXERCISE.md
+
+# Build output
+/bin/
+/dist/
+/tavernator
+/tavernator.exe
+
+# Signing keys — the private half must never be committed.
+*.key
+*.pem
