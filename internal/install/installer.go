@@ -193,11 +193,57 @@ func (i *Installer) CommitCode(staged string) error {
 // RollbackCode restores the previous binary. It is idempotent: calling it when
 // there is nothing to roll back is not an error, because the recovery paths may
 // each independently decide a rollback is needed.
+//
+// Like CommitCode, this moves the current binary aside before moving the
+// replacement in, and for the same reason: renaming *onto* an existing file
+// requires deleting that file, and on Windows the file in question is the
+// running executable, which cannot be deleted. It can be renamed, so it is.
+//
+// Doing it in this order also means a crash midway leaves no current binary and
+// a backup still present, which is exactly the state RecoverInterruptedSwap
+// repairs at the next start.
 func (i *Installer) RollbackCode() error {
 	if _, err := os.Stat(i.paths.Backup); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
+
+	if _, err := os.Stat(i.paths.Current); err == nil {
+		if err := i.discardCurrent(); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
 	return rename(i.paths.Backup, i.paths.Current)
+}
+
+// discardCurrent moves the failed binary into staging, where the next start
+// sweeps it away.
+//
+// It is not deleted here because on Windows it is still executing — this call
+// happens from the very process it is the image of. Staging is on the same
+// filesystem, so the move is atomic, and Sweep clears it once that process is
+// gone.
+func (i *Installer) discardCurrent() error {
+	if err := os.MkdirAll(i.paths.Staging, 0o755); err != nil {
+		return fmt.Errorf("create staging dir: %w", err)
+	}
+
+	// Reserve a unique name rather than reusing a fixed one, so repeated
+	// rollbacks in a single run cannot collide.
+	ext := filepath.Ext(i.paths.Current)
+	tmp, err := os.CreateTemp(i.paths.Staging, "rolled-back-*"+ext)
+	if err != nil {
+		return fmt.Errorf("reserve a name for the failed binary: %w", err)
+	}
+	discarded := tmp.Name()
+	tmp.Close()
+
+	if err := rename(i.paths.Current, discarded); err != nil {
+		return fmt.Errorf("move the failed binary aside: %w", err)
+	}
+	return nil
 }
 
 // CommitData swaps staged word lists into place, keeping the previous set so a

@@ -1,7 +1,9 @@
 package install
 
 import (
+	"errors"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -68,3 +70,102 @@ func TestStagingPatternPreservesDataExtension(t *testing.T) {
 
 // mode is a readability shim for the table above.
 func mode(m uint32) fs.FileMode { return fs.FileMode(m) }
+
+// RollbackCode must never rename onto the running binary.
+//
+// On Windows, replacing an existing file means deleting it, and the file being
+// replaced here is the executable of the very process doing the replacing —
+// which cannot be deleted. The constraint is invisible on POSIX, so this asserts
+// the *shape* of the operation instead: the outgoing binary is moved aside
+// rather than overwritten.
+func TestRollbackCodeMovesTheFailedBinaryAsideFirst(t *testing.T) {
+	dir := t.TempDir()
+	paths := PathsFor(dir, ExeName())
+	inst := New(paths, nil)
+
+	write(t, paths.Current, "failed version")
+	write(t, paths.Backup, "known good")
+
+	if err := inst.RollbackCode(); err != nil {
+		t.Fatalf("RollbackCode() = %v, want nil", err)
+	}
+
+	if got := read(t, paths.Current); got != "known good" {
+		t.Errorf("installed binary is %q, want the previous one restored", got)
+	}
+	if _, err := os.Stat(paths.Backup); !errors.Is(err, os.ErrNotExist) {
+		t.Error("the backup is still in place; it should have been moved, not copied")
+	}
+
+	// The failed binary is retained in staging rather than deleted, because on
+	// Windows it is still executing at this point. Sweep clears it later.
+	entries, err := os.ReadDir(paths.Staging)
+	if err != nil {
+		t.Fatalf("staging dir: %v", err)
+	}
+	var found string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "rolled-back-") {
+			found = read(t, filepath.Join(paths.Staging, e.Name()))
+		}
+	}
+	if found != "failed version" {
+		t.Errorf("failed binary not set aside in staging (found %q)", found)
+	}
+
+	if err := inst.Sweep(); err != nil {
+		t.Fatalf("Sweep() = %v", err)
+	}
+	if entries, _ := os.ReadDir(paths.Staging); len(entries) != 0 {
+		t.Error("Sweep did not clear the discarded binary")
+	}
+}
+
+// Repeated rollbacks in one run must not collide on a fixed name.
+func TestRollbackCodeIsRepeatable(t *testing.T) {
+	dir := t.TempDir()
+	paths := PathsFor(dir, ExeName())
+	inst := New(paths, nil)
+
+	for round := range 3 {
+		write(t, paths.Current, "failed")
+		write(t, paths.Backup, "good")
+		if err := inst.RollbackCode(); err != nil {
+			t.Fatalf("round %d: RollbackCode() = %v", round, err)
+		}
+		if got := read(t, paths.Current); got != "good" {
+			t.Fatalf("round %d: installed binary is %q", round, got)
+		}
+	}
+}
+
+// Nothing to roll back to is not an error: several recovery paths may each
+// independently decide a rollback is warranted.
+func TestRollbackCodeWithoutABackupIsANoop(t *testing.T) {
+	dir := t.TempDir()
+	paths := PathsFor(dir, ExeName())
+	write(t, paths.Current, "only version")
+
+	if err := New(paths, nil).RollbackCode(); err != nil {
+		t.Fatalf("RollbackCode() = %v, want nil", err)
+	}
+	if got := read(t, paths.Current); got != "only version" {
+		t.Errorf("installed binary is %q, want it untouched", got)
+	}
+}
+
+func write(t *testing.T, path, contents string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(contents), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func read(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
