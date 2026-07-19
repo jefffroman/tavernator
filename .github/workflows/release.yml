@@ -39,9 +39,10 @@ jobs:
           for target in linux/amd64 linux/arm64 windows/amd64; do
             GOOS="${target%/*}"; GOARCH="${target#*/}"
             out="dist/tavernator_${GOOS}_${GOARCH}"
-            [ "$GOOS" = windows ] && out="${out}.exe"
+            if [ "$GOOS" = windows ]; then out="${out}.exe"; fi
             GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 go build \
               -trimpath \
+              -o "$out" \
               -ldflags "-s -w \
                 -X github.com/jefffroman/tavernator/internal/version.Code=${VERSION} \
                 -X github.com/jefffroman/tavernator/internal/version.Commit=${GITHUB_SHA} \
@@ -49,11 +50,16 @@ jobs:
                 -X github.com/jefffroman/tavernator/internal/verify.embeddedKeysHex=${{ vars.TAVERNATOR_PUBLIC_KEYS }}" \
               ./cmd/tavernator
           done
+          ls -l dist/
 
       - uses: actions/upload-artifact@v7
         with:
           name: dist-linux-windows
           path: dist/
+          # Without this an empty upload is a warning, and a build that produced
+          # nothing reports success — which is how a missing -o went unnoticed
+          # until a later job could not find the artifact.
+          if-no-files-found: error
 
   # macOS binaries are built on a macOS runner so they can be code-signed.
   # An unsigned darwin/arm64 binary is killed by the kernel on exec, which for an
@@ -88,11 +94,13 @@ jobs:
             codesign --force --sign - "$out"
             codesign --verify --verbose "$out"
           done
+          ls -l dist/
 
       - uses: actions/upload-artifact@v7
         with:
           name: dist-darwin
           path: dist/
+          if-no-files-found: error
 
   manifest:
     name: Build manifest
