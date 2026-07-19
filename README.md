@@ -68,8 +68,21 @@ Full walkthrough: **[docs/updating.md](docs/updating.md)**
 | **Crash recovery** | Atomic swaps, fsynced state, and startup repair of an interrupted update. [→](docs/updating.md#crash-recovery) |
 | **Forkable** | Repo, API host, and trust root are all set at build or in config. [→](docs/releasing.md#forking) |
 
+## Assumptions
+
+Built without being able to ask the questions it raised, so each was written
+down and guessed at instead. The load-bearing ones: clients are deployed and
+unreachable, so every failure mode prefers *running and complaining* to *failing
+cleanly*; installs are per-user and user-writable; releases come from public
+GitHub Releases; and clients may be offline for weeks, so updates jump straight
+to the newest eligible release rather than stepping through intermediate ones.
+
+Each of those, what it bought, and what would change if it is wrong:
+**[docs/assumptions.md](docs/assumptions.md)**
+
 ## Documentation
 
+- **[docs/assumptions.md](docs/assumptions.md)** — what was assumed, and what would change if it is wrong
 - **[docs/installing.md](docs/installing.md)** — downloading, verifying, and running a release
 - **[docs/updating.md](docs/updating.md)** — how the update mechanism works, end to end
 - **[docs/word-lists.md](docs/word-lists.md)** — changing the name tables and shipping them
