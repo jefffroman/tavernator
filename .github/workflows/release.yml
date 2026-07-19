@@ -1,0 +1,236 @@
+name: Release
+
+# Tags drive releases. A code release is v<CalVer>; the same workflow serves a
+# word-list-only release, which simply carries an unchanged code version.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      released_at:
+        description: 'Hold the release until this date (YYYY-MM-DD). Blank means the version date.'
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  # Word lists are versioned independently of the binaries. Bump this when the
+  # vocabulary changes; leave it alone for a code-only release.
+  DATA_VERSION: '2026.07.19.1'
+
+jobs:
+  # Linux and Windows cross-compile cleanly from one runner.
+  build:
+    name: Build (linux, windows)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 windows/amd64; do
+            GOOS="${target%/*}"; GOARCH="${target#*/}"
+            out="dist/tavernator_${GOOS}_${GOARCH}"
+            [ "$GOOS" = windows ] && out="${out}.exe"
+            GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 go build \
+              -trimpath \
+              -ldflags "-s -w \
+                -X github.com/jefffroman/tavernator/internal/version.Code=${VERSION} \
+                -X github.com/jefffroman/tavernator/internal/version.Commit=${GITHUB_SHA} \
+                -X github.com/jefffroman/tavernator/internal/version.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+                -X github.com/jefffroman/tavernator/internal/verify.embeddedKeysHex=${{ vars.TAVERNATOR_PUBLIC_KEYS }}" \
+              ./cmd/tavernator
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-windows
+          path: dist/
+
+  # macOS binaries are built on a macOS runner so they can be code-signed.
+  # An unsigned darwin/arm64 binary is killed by the kernel on exec, which for an
+  # auto-updater means a client that installs one stops working entirely. The
+  # pre-flight self-check would reject it, but only after every client had
+  # downloaded it — better to never publish one.
+  build-darwin:
+    name: Build (darwin)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build and ad-hoc sign
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          for GOARCH in amd64 arm64; do
+            out="dist/tavernator_darwin_${GOARCH}"
+            GOOS=darwin GOARCH="$GOARCH" CGO_ENABLED=0 go build \
+              -trimpath \
+              -ldflags "-s -w \
+                -X github.com/jefffroman/tavernator/internal/version.Code=${VERSION} \
+                -X github.com/jefffroman/tavernator/internal/version.Commit=${GITHUB_SHA} \
+                -X github.com/jefffroman/tavernator/internal/version.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+                -X github.com/jefffroman/tavernator/internal/verify.embeddedKeysHex=${{ vars.TAVERNATOR_PUBLIC_KEYS }}" \
+              -o "$out" ./cmd/tavernator
+            codesign --force --sign - "$out"
+            codesign --verify --verbose "$out"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-darwin
+          path: dist/
+
+  manifest:
+    name: Build manifest
+    needs: [build, build-darwin]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/download-artifact@v4
+        with: { name: dist-linux-windows, path: dist }
+      - uses: actions/download-artifact@v4
+        with: { name: dist-darwin, path: dist }
+
+      - name: Assemble
+        run: |
+          set -euo pipefail
+          cp internal/wordlist/default_wordlists.json dist/wordlists.json
+          go run ./cmd/tavernator-manifest \
+            -dir dist \
+            -base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}" \
+            -code-version "${GITHUB_REF_NAME#v}" \
+            -data-version "${DATA_VERSION}" \
+            -released-at "${{ inputs.released_at }}" \
+            -out dist/manifest.json
+          cat dist/manifest.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-manifest
+          path: dist/
+
+  # Signing is isolated in its own job with read-only repository access and a
+  # protected environment. The signing key is the trust root for every deployed
+  # client: whoever holds it controls what they run.
+  #
+  # An Actions secret is not an HSM, and this is the honest limitation of the
+  # scheme. What mitigates it: this job can do nothing but sign, the environment
+  # can require review, and clients trust a *set* of keys, so rotation is a
+  # routine operation rather than a fleet-bricking event.
+  sign:
+    name: Sign manifest
+    needs: manifest
+    runs-on: ubuntu-latest
+    environment: release-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/download-artifact@v4
+        with: { name: dist-manifest, path: dist }
+
+      - name: Sign
+        env:
+          TAVERNATOR_SIGNING_KEY: ${{ secrets.TAVERNATOR_SIGNING_KEY }}
+        run: go run ./cmd/tavernator-sign -in dist/manifest.json
+
+      # Verify with the public key clients actually carry, before publishing.
+      # A manifest signed by the wrong key would be rejected by every client and
+      # look, from the outside, exactly like a fleet that stopped updating.
+      - name: Verify against the published public key
+        run: |
+          go run ./cmd/tavernator-sign -verify \
+            -in dist/manifest.json \
+            -pub "${{ vars.TAVERNATOR_PUBLIC_KEYS }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-signed
+          path: dist/
+
+  publish:
+    name: Publish release
+    needs: sign
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: dist-signed, path: dist }
+
+      - name: Upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum * > SHA256SUMS)
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            dist/*
+
+  # Re-check the release exactly as a client would, over the public URLs, after
+  # it is live. This is cheap and it catches the failure that matters most: a
+  # release no client can install. Discovering that from the outside would mean
+  # waiting for a fleet to go quiet.
+  verify:
+    name: Verify published release
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download and verify as a client would
+        run: |
+          set -euo pipefail
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
+          mkdir -p check
+          curl -fsSL "$base/manifest.json"     -o check/manifest.json
+          curl -fsSL "$base/manifest.json.sig" -o check/manifest.json.sig
+          go run ./cmd/tavernator-sign -verify \
+            -in check/manifest.json \
+            -pub "${{ vars.TAVERNATOR_PUBLIC_KEYS }}"
+
+      - name: Confirm every declared artifact is downloadable and matches
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, urllib.request
+          m = json.load(open("check/manifest.json"))
+          targets = list(m["code"].values()) + [m["data"]]
+          for a in targets:
+              body = urllib.request.urlopen(a["url"]).read()
+              got = hashlib.sha256(body).hexdigest()
+              assert got == a["sha256"], f'{a["name"]}: {got} != {a["sha256"]}'
+              assert len(body) == a["size"], f'{a["name"]}: size mismatch'
+              print(f'ok {a["name"]}')
+          PY
