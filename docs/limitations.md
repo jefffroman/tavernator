@@ -43,6 +43,23 @@ The signing key lives in a GitHub Actions secret, which is not an HSM. See
 [security.md](security.md#known-exposure) for the mitigations in place and the
 real fix that is not.
 
+## First-install verification
+
+Every update after the first is verified by the program itself, against a key
+compiled into the binary. The **first** install is the one nothing has checked,
+and verifying it by hand currently requires Go and a source checkout, because
+`tavernator-sign` is not published as a release artifact.
+
+That is a lot to ask of someone who only wanted a binary, and it means most
+first installs will fall back to `SHA256SUMS` over HTTPS — which proves the
+download is intact but not that it is ours, since the checksums are served from
+the same place as the binary.
+
+**The remedy not taken:** publish `tavernator-sign` alongside the release, or a
+one-line verify script with the public key inlined. Small, and it would close the
+one gap in the chain of trust that a user cannot close for themselves. It was
+scoped out rather than judged unnecessary.
+
 ## Install location
 
 Per-user installs only. A binary installed to `/usr/local/bin` or
