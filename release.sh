@@ -52,16 +52,27 @@ REMOTE=$(git rev-parse origin/main)
 
 # A release built from a commit CI has not vetted is the one thing worth being
 # stubborn about, since every client will install it unprompted.
+#
+# This asks the CI workflow directly rather than reading the commit's check-runs.
+# Check-runs mixes in every workflow that touched the commit — including the
+# release workflow's own jobs on a re-release — and, more importantly, an
+# unfinished run reports a null conclusion, which is easy to let through by
+# accident. Counting states explicitly makes "still running" a distinct answer
+# from "passed", which it very much is.
 if [ "$SKIP_CI" = false ]; then
-  CONCLUSIONS=$(gh api "repos/$REPO_SLUG/commits/$LOCAL/check-runs" \
-    --jq '[.check_runs[] | select(.name != "Publish release") | .conclusion] | join(" ")' 2>/dev/null) \
-    || fail "could not read CI status for $LOCAL (pass --skip-ci-check to override)"
+  CI_COUNTS=$(gh api "repos/$REPO_SLUG/actions/workflows/ci.yml/runs?head_sha=$LOCAL&per_page=20" \
+    --jq '[.workflow_runs[]] as $r
+          | "\($r | length) \($r | map(select(.status != "completed")) | length) \($r | map(select(.conclusion != null and .conclusion != "success")) | length)"' \
+    2>/dev/null) || fail "could not read CI status for $LOCAL (pass --skip-ci-check to override)"
 
-  [ -n "$CONCLUSIONS" ] || fail "no CI runs found for $LOCAL (pass --skip-ci-check to override)"
-  case "$CONCLUSIONS" in
-    *failure*|*cancelled*|*timed_out*|*null*)
-      fail "CI is not green on $LOCAL: $CONCLUSIONS (pass --skip-ci-check to override)" ;;
-  esac
+  read -r CI_TOTAL CI_PENDING CI_FAILED <<<"$CI_COUNTS"
+
+  [ "${CI_TOTAL:-0}" -gt 0 ] \
+    || fail "no CI run found for $LOCAL (pass --skip-ci-check to override)"
+  [ "$CI_PENDING" -eq 0 ] \
+    || fail "CI is still running on $LOCAL ($CI_PENDING of $CI_TOTAL unfinished); wait for it"
+  [ "$CI_FAILED" -eq 0 ] \
+    || fail "CI failed on $LOCAL ($CI_FAILED of $CI_TOTAL); fix it or pass --skip-ci-check"
 fi
 
 # --- work out the version ---------------------------------------------------
