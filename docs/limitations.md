@@ -86,10 +86,23 @@ Windows on ARM is not built. Nothing prevents it; it simply was not needed.
 
 ## Testing
 
-**The Windows paths are untested locally.** CI runs the full suite on Windows,
-but the author could not exercise those paths during development. The
-rename-away-first swap and the anti-virus retry loop are the two most likely
-places for a platform-specific surprise.
+**Windows is validated only in CI.** The full suite — unit and integration —
+passes on `windows-latest`, so the swap, the rollback, the lock, and the
+spawn-and-exit restart are all genuinely exercised there. But development was on
+macOS, so nothing was ever run on Windows outside CI, and no manual verification
+backs it up.
+
+That distinction earned itself. The first CI run failed every Windows
+integration test and uncovered two bugs that would have made self-update
+completely inoperative on that platform: staged files were named without an
+executable extension, so the pre-flight could never run one; and the rollback
+renamed the replacement *onto* the running binary, which Windows refuses because
+replacing a file means deleting it. Both were in the area flagged here as most
+likely to surprise, and neither was visible from a POSIX workstation.
+
+The remaining risk is the anti-virus retry loop around renames. It is exercised
+in CI but CI runners are not a representative anti-virus environment, so an
+intermittent `ERROR_ACCESS_DENIED` in the field is still plausible.
 
 **No concurrent load test across a restart.** The integration suite asserts that
 `execve` happened in place by checking the pid is preserved, which is
