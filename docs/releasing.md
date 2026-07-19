@@ -89,6 +89,26 @@ is the reason the key deserves more care than most secrets.
 ## Cutting a release
 
 ```sh
+./release.sh
+```
+
+It works out today's date, finds the highest sequence already used for it, tags
+the next one, and follows the run. `--dry-run` shows what it would do.
+
+Before tagging it insists that you are on `main`, that the tree is clean, that
+`main` matches the remote, and that **CI is green on the commit being released**.
+That last check is the one worth keeping: every client installs a release
+unprompted, and withdrawing one only stops it spreading — it does not recall it
+from anyone who already has it. `--skip-ci-check` overrides, deliberately
+awkwardly.
+
+The date is taken in UTC, because release eligibility is judged against the
+release server's clock. A local date could produce a tag that clients hold until
+tomorrow.
+
+By hand, if you prefer:
+
+```sh
 git tag v2026.07.19.1
 git push origin v2026.07.19.1
 ```
