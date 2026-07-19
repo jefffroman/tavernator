@@ -98,6 +98,7 @@ func (u *Updater) Apply(ctx context.Context, plan Plan) error {
 
 func (u *Updater) applyCode(ctx context.Context, plan Plan, releaseLock func()) error {
 	inst := u.installer
+	runningCode, _ := u.versions()
 
 	staged, err := u.stage(ctx, plan.CodeArtifact, 0o755)
 	if err != nil {
@@ -144,6 +145,24 @@ func (u *Updater) applyCode(ctx context.Context, plan Plan, releaseLock func()) 
 		}
 	}
 
+	// Record the attempt before restarting. Everything after this point can go
+	// wrong in ways this process will not survive to observe — a crash between
+	// the renames, a successor that panics in init — and this file is the only
+	// thing that will still be true afterwards.
+	if u.probation != nil {
+		if err := u.probation.Begin(runningCode.String(), plan.CodeVersion.String(), plan.Data); err != nil {
+			// Rather than restart into a version nothing is watching, put the
+			// old one back. An unmonitored update is how fleets get bricked.
+			if rb := inst.RollbackCode(); rb != nil {
+				return fmt.Errorf("record probation: %w (rollback also failed: %v)", err, rb)
+			}
+			if plan.Data {
+				_ = inst.RollbackData()
+			}
+			return fmt.Errorf("record probation: %w", err)
+		}
+	}
+
 	u.log.Info("installed update",
 		"version", plan.CodeVersion,
 		"data_version", plan.DataVersion,
@@ -161,7 +180,11 @@ func (u *Updater) applyCode(ctx context.Context, plan Plan, releaseLock func()) 
 	if err := u.restarter.Restart(ctx, inst.Paths().Current); err != nil {
 		// The swap did not happen, so this process still owns its listener and
 		// is still the old version — but the *installed* binary is now the new
-		// one. Put it back so the two agree.
+		// one. Put it back so the two agree, and clear the probation record,
+		// since nothing is on trial after all.
+		if u.probation != nil {
+			_ = u.probation.ClearProbation()
+		}
 		if rb := inst.RollbackCode(); rb != nil {
 			return fmt.Errorf("restart: %w (rollback also failed: %v)", err, rb)
 		}

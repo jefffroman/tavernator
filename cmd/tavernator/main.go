@@ -21,6 +21,7 @@ import (
 	"github.com/jefffroman/tavernator/internal/httpapi"
 	"github.com/jefffroman/tavernator/internal/install"
 	"github.com/jefffroman/tavernator/internal/netx"
+	"github.com/jefffroman/tavernator/internal/probation"
 	"github.com/jefffroman/tavernator/internal/proc"
 	"github.com/jefffroman/tavernator/internal/release"
 	"github.com/jefffroman/tavernator/internal/release/github"
@@ -96,9 +97,23 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	// Recover from a crash that landed between the two renames of a swap,
-	// leaving no current binary. Done before anything else touches the install.
 	inst := install.New(paths, nil)
+
+	prob, err := probation.Open(paths.State)
+	if err != nil {
+		return err
+	}
+
+	// Startup recovery, in this order and as early as possible. Everything below
+	// exists to make a client that installed a bad version fix itself without
+	// anyone reaching it.
+	onProbation, err := recoverStartup(prob, inst, cfg, info.Code, log)
+	if err != nil {
+		return err
+	}
+
+	// Recover from a crash that landed between the two renames of a swap,
+	// leaving no current binary.
 	if recovered, err := inst.RecoverInterruptedSwap(); err != nil {
 		log.Error("could not recover an interrupted update", "error", err)
 	} else if recovered {
@@ -126,8 +141,11 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("listen on %s: %w", listenAddr, err)
 	}
 
-	opts := []httpapi.Option{httpapi.WithRestartInfo(inherited, proc.New().ZeroDowntime())}
-	upd := buildUpdater(cfg, store, paths, restarter, log)
+	opts := []httpapi.Option{
+		httpapi.WithRestartInfo(inherited, proc.New().ZeroDowntime()),
+		httpapi.WithProbation(prob.State),
+	}
+	upd := buildUpdater(cfg, store, paths, prob, restarter, log)
 	if upd != nil {
 		opts = append(opts, httpapi.WithUpdater(upd.Status, func(ctx context.Context) (string, error) {
 			// The check is synchronous — it is quick, and the caller wants the
@@ -165,6 +183,13 @@ func run(args []string, stdout, stderr io.Writer) error {
 
 	if upd != nil {
 		go upd.Run(ctx)
+	}
+
+	// Prove this version works, or put the previous one back. Started only after
+	// the server is listening, since the probe goes out through the network
+	// stack to check the thing that actually matters.
+	if onProbation {
+		go proveOrRevert(ctx, prob, inst, cfg, info.Code, ln.Addr().String(), restartCh, log)
 	}
 
 	log.Info("tavernator starting",
@@ -269,6 +294,147 @@ func restartInto(
 		return fmt.Errorf("restart into %s: %w", binary, err)
 	}
 	return nil // unreachable: Restart does not return on success
+}
+
+// proveOrRevert probes this version and, if it cannot serve, restores the
+// previous one and hands over to it.
+//
+// The revert deliberately clears probation *before* restarting. A rollback must
+// never itself be put on trial: the restored binary failing to prove itself
+// would revert again, and again, forever.
+func proveOrRevert(
+	ctx context.Context,
+	prob *probation.Store,
+	inst *install.Installer,
+	cfg config.Config,
+	runningVersion string,
+	addr string,
+	restartCh chan<- string,
+	log *slog.Logger,
+) {
+	prober := &probation.Prober{
+		Addr:    addr,
+		Version: runningVersion,
+		Timeout: cfg.ProbeTimeout.Duration(),
+		Log:     log,
+	}
+
+	if err := prober.Run(ctx); err == nil {
+		if err := prob.Promote(); err != nil {
+			log.Error("could not record promotion", "error", err)
+			return
+		}
+		log.Info("version promoted: proved itself healthy", "version", runningVersion)
+		return
+	} else if ctx.Err() != nil {
+		// Shutting down, not failing. Leave the state alone: this version is
+		// still on probation and will be given another attempt next start.
+		return
+	} else {
+		log.Error("version failed to prove itself; rolling back",
+			"version", runningVersion, "error", err)
+	}
+
+	st := prob.State()
+	if st.DataRolledForward {
+		if err := inst.RollbackData(); err != nil {
+			log.Error("could not roll back word lists", "error", err)
+		}
+	}
+	if err := inst.RollbackCode(); err != nil {
+		// Nothing left to roll back to. Keep serving rather than exiting: a
+		// running client that complains is recoverable, a dead one is not.
+		log.Error("could not roll back; continuing to run the unhealthy version",
+			"error", err)
+		return
+	}
+	if err := prob.Fail(runningVersion, "failed its health probe"); err != nil {
+		log.Error("could not record the failure", "error", err)
+	}
+
+	// Hand the restart to main, which owns the drain and the socket handoff.
+	select {
+	case restartCh <- inst.Paths().Current:
+	case <-ctx.Done():
+	}
+}
+
+// recoverStartup runs before anything that could fail in an interesting way,
+// and reports whether this process must prove itself.
+//
+// The ordering is the point. A version that panics during startup leaves no
+// trace except what was written before it panicked, so the attempt counter is
+// incremented and fsynced first — ahead of loading word lists, binding a
+// socket, or anything else with an opinion. Whatever restarts the program next
+// then sees the count and can roll back, which is how a client self-heals with
+// no live process to do the healing.
+func recoverStartup(
+	prob *probation.Store,
+	inst *install.Installer,
+	cfg config.Config,
+	runningVersion string,
+	log *slog.Logger,
+) (onProbation bool, err error) {
+	st := prob.State()
+
+	// This process is the result of a revert that already happened: state still
+	// names an update, but a different version is running. Clear the probation
+	// and keep the blacklist, so the failed version is not retried.
+	if st.IsRevertResult(runningVersion) {
+		log.Warn("started after a rollback",
+			"failed_version", st.ToVersion,
+			"running", runningVersion)
+		return false, prob.ClearProbation()
+	}
+
+	if !st.OnProbation(runningVersion) {
+		return false, nil
+	}
+
+	attempts, err := prob.RecordAttempt()
+	if err != nil {
+		// Without a durable record nothing can roll this back later, so decline
+		// to run on trial at all rather than run unmonitored.
+		return false, fmt.Errorf("record probation attempt: %w", err)
+	}
+
+	if attempts > cfg.MaxUpdateAttempts {
+		// This version has had its chances. Put the previous one back and hand
+		// over to it.
+		reason := fmt.Sprintf("failed to start %d times", attempts)
+		log.Error("rolling back a version that will not start",
+			"version", runningVersion, "attempts", attempts)
+
+		if st.DataRolledForward {
+			if err := inst.RollbackData(); err != nil {
+				log.Error("could not roll back word lists", "error", err)
+			}
+		}
+		if err := inst.RollbackCode(); err != nil {
+			return false, fmt.Errorf("roll back %s: %w", runningVersion, err)
+		}
+		if err := prob.Fail(runningVersion, reason); err != nil {
+			log.Error("could not record the failure", "error", err)
+		}
+
+		// Hand over to the restored binary. No socket to carry across — nothing
+		// has been bound yet — and no probation, because a rollback is never
+		// itself put on trial.
+		if err := proc.New().Restart(context.Background(), proc.Spec{
+			Path: inst.Paths().Current,
+			Args: os.Args[1:],
+		}); err != nil {
+			return false, fmt.Errorf("restart into the restored version: %w", err)
+		}
+		return false, nil // unreachable
+	}
+
+	log.Warn("on probation: this version must prove itself",
+		"version", runningVersion,
+		"replacing", st.FromVersion,
+		"attempt", attempts,
+		"of", cfg.MaxUpdateAttempts)
+	return true, nil
 }
 
 // chanRestarter hands a restart request to main rather than performing it.
@@ -380,6 +546,7 @@ func buildUpdater(
 	cfg config.Config,
 	store *wordlist.Store,
 	paths install.Paths,
+	prob *probation.Store,
 	restarter updater.Restarter,
 	log *slog.Logger,
 ) *updater.Updater {
@@ -446,6 +613,8 @@ func buildUpdater(
 		DataSchemaMin: wordlist.SchemaMin,
 		DataSchemaMax: wordlist.SchemaMax,
 		BuiltAt:       builtAt(log),
+		Probation:     prob,
+		Blacklist:     prob.Blacklist,
 	})
 	if err != nil {
 		log.Error("self-update unavailable", "error", err)

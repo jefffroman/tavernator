@@ -5,6 +5,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/jefffroman/tavernator/internal/probation"
 	"github.com/jefffroman/tavernator/internal/updater"
 	"github.com/jefffroman/tavernator/internal/version"
 )
@@ -36,6 +37,11 @@ type Health struct {
 	// Update is absent when self-update is unavailable — a development build,
 	// or one without a trust root compiled in.
 	Update *updater.Status `json:"update,omitempty"`
+
+	// Probation explains why a client is running an older version than the feed
+	// offers: a version on trial, or one that was rolled back and blacklisted.
+	// Without this, a stuck client is indistinguishable from a current one.
+	Probation *probation.State `json:"probation,omitempty"`
 }
 
 func (s *Server) health() Health {
@@ -53,6 +59,10 @@ func (s *Server) health() Health {
 	if s.updateStatus != nil {
 		st := s.updateStatus()
 		h.Update = &st
+	}
+	if s.probationState != nil {
+		st := s.probationState()
+		h.Probation = &st
 	}
 	return h
 }

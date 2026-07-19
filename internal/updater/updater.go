@@ -13,6 +13,7 @@ import (
 	"github.com/jefffroman/tavernator/internal/clock"
 	"github.com/jefffroman/tavernator/internal/config"
 	"github.com/jefffroman/tavernator/internal/install"
+	"github.com/jefffroman/tavernator/internal/probation"
 	"github.com/jefffroman/tavernator/internal/release"
 	"github.com/jefffroman/tavernator/internal/verify"
 	"github.com/jefffroman/tavernator/internal/version"
@@ -100,6 +101,11 @@ type Options struct {
 	// BuiltAt is when the running binary was built, enabling the
 	// build-regression gate. Zero disables it.
 	BuiltAt time.Time
+
+	// Probation records an update before the restart, so a successor that never
+	// comes up can be rolled back. Nil skips that record, which means a failed
+	// update would not self-heal.
+	Probation *probation.Store
 }
 
 // Updater polls the release feed and decides what to do about what it finds.
@@ -118,6 +124,7 @@ type Updater struct {
 	restarter Restarter
 	store     *wordlist.Store
 	builtAt   time.Time
+	probation *probation.Store
 
 	// applying is the in-process single-flight guard for Apply.
 	applying atomic.Bool
@@ -178,6 +185,7 @@ func New(opts Options) (*Updater, error) {
 		restarter: opts.Restarter,
 		store:     opts.Store,
 		builtAt:   opts.BuiltAt,
+		probation: opts.Probation,
 
 		rnd: opts.Rand,
 		status: Status{

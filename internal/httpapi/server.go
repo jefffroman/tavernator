@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/jefffroman/tavernator/internal/probation"
 	"github.com/jefffroman/tavernator/internal/tavern"
 	"github.com/jefffroman/tavernator/internal/updater"
 	"github.com/jefffroman/tavernator/internal/wordlist"
@@ -24,8 +25,15 @@ type Server struct {
 	updateStatus func() updater.Status
 	checkNow     func(context.Context) (string, error)
 
+	probationState func() probation.State
+
 	listenerInherited   bool
 	zeroDowntimeRestart bool
+}
+
+// WithProbation reports rollback and blacklist state on /health.
+func WithProbation(state func() probation.State) Option {
+	return func(s *Server) { s.probationState = state }
 }
 
 // WithRestartInfo records how this process got its socket and what the next

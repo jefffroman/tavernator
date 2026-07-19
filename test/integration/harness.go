@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/jefffroman/tavernator/internal/httpapi"
+	"github.com/jefffroman/tavernator/internal/probation"
 	"github.com/jefffroman/tavernator/internal/release"
 	"github.com/jefffroman/tavernator/internal/release/faketransport"
 	"github.com/jefffroman/tavernator/internal/verify"
@@ -431,6 +432,33 @@ func (h *harness) logs() string {
 		return "(no log)"
 	}
 	return "--- app log ---\n" + string(b)
+}
+
+// writeState seeds the probation state file, so a test can place the
+// installation in a state that would otherwise take a real failure to reach.
+func (h *harness) writeState(st probation.State) {
+	h.t.Helper()
+	b, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.install, "state.json"), append(b, '\n'), 0o644); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// readState reads the probation state back off disk.
+func (h *harness) readState() probation.State {
+	h.t.Helper()
+	raw, err := os.ReadFile(filepath.Join(h.install, "state.json"))
+	if err != nil {
+		h.t.Fatalf("reading probation state: %v\n%s", err, h.logs())
+	}
+	var st probation.State
+	if err := json.Unmarshal(raw, &st); err != nil {
+		h.t.Fatal(err)
+	}
+	return st
 }
 
 func (h *harness) installedFiles() []string {
