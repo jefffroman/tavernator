@@ -100,6 +100,7 @@ claims above are checked.
 ## Layout
 
 ```
+release.sh                cut a release with the next CalVer for today
 cmd/tavernator            the program
 cmd/tavernator-keygen     generate a signing key
 cmd/tavernator-sign       sign a manifest (needs the private key)
